@@ -203,6 +203,10 @@ impl CpuResourceTracker {
         if let Some(flb) = &self.fineloadbalancing {
             let domains = flb.system_domains.immutable_clone();
             if !domains.is_empty() {
+                let total_assigned: u32 = domains.iter().map(|d| d.assigned_cores).sum();
+                if self.cores > total_assigned as f64 {
+                    return true;
+                }
                 return domains
                     .iter()
                     .any(|d| d.used_cores().saturating_add(cpus) <= d.assigned_cores);

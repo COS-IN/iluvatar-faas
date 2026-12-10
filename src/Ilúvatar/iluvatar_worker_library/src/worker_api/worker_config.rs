@@ -551,9 +551,19 @@ pub struct PostedPriceConfig {
     /// and thread `nice` values by function runtime class (`hello = -10`, `bfs = 0`, `gzip = +5`, `pyaes = +10`).
     /// Default false.
     pub eevdf_nice_hints: Option<bool>,
-    /// Account for heterogeneous CPU domain clock speeds (`scaling_max_freq` -> slowdown `f_max / f_d`)
+    /// Account for heterogeneous CPU domain clock speeds (`scaling_max_freq` -> slowdown `(f_max / f_d)^gamma`)
     /// when pricing private runtime and externality costs across domains (default true; no-op on homogeneous CPUs).
     pub heterogeneous_speed_aware: Option<bool>,
+    /// Exponent `gamma` mapping clock-frequency ratio `(f_max / f_d)` to effective execution slowdown
+    /// `alpha_d = (f_max / f_d)^gamma` (default `0.5`, giving `~1.414x` at a 2:1 P/E clock ratio).
+    pub speed_slowdown_exponent: Option<f64>,
+    /// Enable online per-function contention sensitivity `kappa_f` (`sigma_{f,d} = kappa_f * sigma_d(rho)`),
+    /// learned from realized warm stretch under contention (`rho >= 0.45`) with zero offline profiling (default false).
+    pub online_sensitivity: Option<bool>,
+    /// Enable online per-(function, domain) slowdown `alpha_{f,d} = s_hat_{f,d} / min_{d'} s_hat_{f,d'} >= 1.0`,
+    /// learned from low-contention warm executions (`rho <= 0.65`) to capture cache/IPC and P/E domain asymmetry
+    /// without offline profiling or static frequency exponents (default false).
+    pub online_domain_speed: Option<bool>,
     /// Optional legacy calibration block retained for config compatibility.
     pub pricing_calibration: Option<CongestionPricingCalibration>,
 }

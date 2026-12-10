@@ -714,12 +714,14 @@ impl CpuQueueingInvoker {
             }
             let wall_exec_ms = now().duration_since(start).as_secs_f64() * 1000.0;
             let is_cold = matches!(result, Ok((_, _, _, ContainerState::Cold, _)));
-            pp.record_execution_observation(
+            let obs_rho = 0.5 * (dispatch_rho + exec_end_rho);
+            pp.record_execution_observation_with_rho(
                 actual_domain,
                 &item.registration.fqdn,
                 wall_exec_ms,
                 is_cold,
                 exec_ms,
+                obs_rho,
             );
         }
 

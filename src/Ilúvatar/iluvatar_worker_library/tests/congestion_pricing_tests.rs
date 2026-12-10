@@ -1276,9 +1276,9 @@ fn test_heterogeneous_pe_speed_aware_pricing() {
     cmap.update("pyaes", Chars::CpuWarmTime, 0.400);
     cmap.update("pyaes", Chars::CpuColdTime, 0.250);
 
-    // D0 = 8 P-threads (alpha=1.0), D1 = 16 E-threads (alpha=2.0)
+    // D0 = 8 P-threads (alpha=1.0), D1 = 16 E-threads (alpha=1.414, i.e. 2^0.5)
     let domain_cores = vec![8, 16];
-    let slowdowns = vec![1.0, 2.0];
+    let slowdowns = vec![1.0, 2.0_f64.sqrt()];
     let estimator = Box::new(UnitFootprintEstimator::new_heterogeneous(domain_cores.clone()));
     let coord = PostedPriceCoordinator::with_domain_cores_slowdowns_and_estimator(
         None,
@@ -1290,9 +1290,9 @@ fn test_heterogeneous_pe_speed_aware_pricing() {
         estimator,
     );
 
-    // Load 5 tasks onto D0 (P-cores, rho=5/8=0.625) and 4 tasks onto D1 (E-cores, rho=4/16=0.25).
-    // Give D0 higher active_weight from mixed hello/bfs traffic.
-    for _ in 0..3 {
+    // Load 4 tasks onto D0 (P-cores, rho=4/8=0.50: all 4 physical cores occupied, pre-SMT)
+    // and 4 tasks onto D1 (E-cores, rho=4/16=0.25).
+    for _ in 0..2 {
         coord.on_dispatch(0, "hello", 1.0);
     }
     for _ in 0..2 {
@@ -1333,4 +1333,189 @@ fn test_heterogeneous_pe_speed_aware_pricing() {
         cold_snap.cold_admitted,
         "first cold replica onto E-core D1 must admit despite 2x clock slowdown penalty"
     );
+}
+
+#[test]
+fn test_online_sensitivity_kappa_learning_and_pricing() {
+    let cmap = worker_char_map();
+    cmap.update("bfs", Chars::CpuWarmTime, 0.050);
+    cmap.update("gzip", Chars::CpuWarmTime, 0.050);
+
+    // 1. Default config (`online_sensitivity` omitted/false) keeps kappa == 1.0.
+    let base_coord = PostedPriceCoordinator::with_domain_cores_and_estimator(
+        None,
+        FineLoadBalancingWeak::new(),
+        cmap.clone(),
+        None,
+        vec![8, 8],
+        Box::new(UnitFootprintEstimator::new_heterogeneous(vec![8, 8])),
+    );
+    for _ in 0..30 {
+        base_coord.record_execution_observation_with_rho(0, "bfs", 80.0, false, None, 0.85);
+        base_coord.record_execution_observation_with_rho(0, "gzip", 55.0, false, None, 0.85);
+    }
+    assert!((base_coord.sensitivity_kappa("bfs") - 1.0).abs() < 1e-9);
+    assert!((base_coord.sensitivity_kappa("gzip") - 1.0).abs() < 1e-9);
+
+    // 2. Enabled config (`online_sensitivity = true`):
+    let cfg: PostedPriceConfig =
+        serde_json::from_str(r#"{"online_sensitivity":true}"#).unwrap();
+    assert_eq!(cfg.online_sensitivity, Some(true));
+
+    let coord = PostedPriceCoordinator::with_domain_cores_and_estimator(
+        Some(&cfg),
+        FineLoadBalancingWeak::new(),
+        cmap,
+        None,
+        vec![8, 8],
+        Box::new(UnitFootprintEstimator::new_heterogeneous(vec![8, 8])),
+    );
+
+    // Low-contention observations (rho < 0.45) must NOT perturb kappa from 1.0
+    // (they only maintain the uncontended baseline `s_i_ms`).
+    for _ in 0..5 {
+        coord.record_execution_observation_with_rho(0, "bfs", 50.0, false, None, 0.25);
+        coord.record_execution_observation_with_rho(0, "gzip", 50.0, false, None, 0.25);
+    }
+    // Even a single high-latency jitter outlier at low rho must not touch kappa.
+    coord.record_execution_observation_with_rho(0, "bfs", 52.0, false, None, 0.25);
+    assert!(
+        (coord.sensitivity_kappa("bfs") - 1.0).abs() < 1e-9,
+        "low-rho noise must not update kappa_bfs, got {}",
+        coord.sensitivity_kappa("bfs")
+    );
+    assert!(
+        (coord.sensitivity_kappa("gzip") - 1.0).abs() < 1e-9,
+        "low-rho noise must not update kappa_gzip, got {}",
+        coord.sensitivity_kappa("gzip")
+    );
+
+    // High-contention observations (rho = 0.85, sigma_d(0.85) ~= 0.561):
+    // - bfs stretches by +65% (82.5 ms vs 50 ms baseline) -> kappa_bfs ~ 1.16 (> 1.0)
+    // - gzip stretches by +15% (57.5 ms vs 50 ms baseline) -> kappa_gzip ~ 0.27 (< 0.45)
+    for _ in 0..40 {
+        coord.record_execution_observation_with_rho(0, "bfs", 82.5, false, None, 0.85);
+        coord.record_execution_observation_with_rho(0, "gzip", 57.5, false, None, 0.85);
+    }
+    let kappa_bfs = coord.sensitivity_kappa("bfs");
+    let kappa_gzip = coord.sensitivity_kappa("gzip");
+    assert!(
+        kappa_bfs > 1.05 && kappa_bfs <= 2.50,
+        "expected interference-sensitive bfs kappa > 1.05, got {kappa_bfs}"
+    );
+    assert!(
+        kappa_gzip >= 0.25 && kappa_gzip < 0.45,
+        "expected compute-bound gzip kappa in [0.25, 0.45), got {kappa_gzip}"
+    );
+
+    // Verify private_cost scales with kappa_f under contention and RAII dispatch guard
+    // attributes `w_0 * kappa_f` symmetrically to `active_weight` (returns to 0 on drop).
+    let g_bfs = coord.begin_dispatch(&TEST_TID, "bfs", 0, None, None);
+    let g_gzip = coord.begin_dispatch(&TEST_TID, "gzip", 1, None, None);
+    let (_, w_bfs) = coord.priority_weight("bfs");
+    let (_, w_gzip) = coord.priority_weight("gzip");
+
+    let (_, bfs_snap) = coord.rank_domains_with_state("bfs", true, &[0, 1], 1);
+    let (_, gzip_snap) = coord.rank_domains_with_state("gzip", true, &[0, 1], 1);
+    let aw_d0 = bfs_snap.candidates.iter().find(|c| c.domain == 0).unwrap().active_weight;
+    let aw_d1 = bfs_snap.candidates.iter().find(|c| c.domain == 1).unwrap().active_weight;
+    assert!(
+        (aw_d0 - w_bfs * kappa_bfs).abs() < 1e-6,
+        "D0 active_weight {aw_d0} != w_bfs*kappa_bfs {}",
+        w_bfs * kappa_bfs
+    );
+    assert!(
+        (aw_d1 - w_gzip * kappa_gzip).abs() < 1e-6,
+        "D1 active_weight {aw_d1} != w_gzip*kappa_gzip {}",
+        w_gzip * kappa_gzip
+    );
+
+    // On equally loaded D0 (1/8) vs D1 (1/8), bfs has higher self-stretch private_cost than gzip.
+    let bfs_priv = bfs_snap.candidates.iter().find(|c| c.domain == 0).unwrap().private_cost;
+    let gzip_priv = gzip_snap.candidates.iter().find(|c| c.domain == 0).unwrap().private_cost;
+    assert!(
+        bfs_priv > gzip_priv * 2.0,
+        "expected bfs private_cost ({bfs_priv}) >> gzip private_cost ({gzip_priv})"
+    );
+
+    drop(g_bfs);
+    drop(g_gzip);
+    let (_, post_snap) = coord.rank_domains_with_state("bfs", true, &[0, 1], 1);
+    assert_eq!(post_snap.candidates.iter().find(|c| c.domain == 0).unwrap().active_weight, 0.0);
+    assert_eq!(post_snap.candidates.iter().find(|c| c.domain == 1).unwrap().active_weight, 0.0);
+}
+
+#[test]
+fn test_online_domain_speed_alpha_learning_and_routing() {
+    let cmap = worker_char_map();
+    cmap.update("bfs", Chars::CpuWarmTime, 0.050);
+    cmap.update("gzip", Chars::CpuWarmTime, 0.350);
+
+    // 1. Default (`online_domain_speed` omitted/false) stays 1.0 on homogeneous domains.
+    let base_coord = PostedPriceCoordinator::with_domain_cores_and_estimator(
+        None,
+        FineLoadBalancingWeak::new(),
+        cmap.clone(),
+        None,
+        vec![8, 16],
+        Box::new(UnitFootprintEstimator::new_heterogeneous(vec![8, 16])),
+    );
+    for _ in 0..15 {
+        base_coord.record_execution_observation_with_rho(0, "bfs", 44.0, false, None, 0.30);
+        base_coord.record_execution_observation_with_rho(1, "bfs", 50.0, false, None, 0.30);
+    }
+    assert!((base_coord.effective_domain_slowdown("bfs", 0) - 1.0).abs() < 1e-9);
+    assert!((base_coord.effective_domain_slowdown("bfs", 1) - 1.0).abs() < 1e-9);
+
+    // 2. Enabled (`online_domain_speed = true`):
+    let cfg: PostedPriceConfig =
+        serde_json::from_str(r#"{"online_domain_speed":true}"#).unwrap();
+    assert_eq!(cfg.online_domain_speed, Some(true));
+    let coord = PostedPriceCoordinator::with_domain_cores_and_estimator(
+        Some(&cfg),
+        FineLoadBalancingWeak::new(),
+        cmap,
+        None,
+        vec![8, 16],
+        Box::new(UnitFootprintEstimator::new_heterogeneous(vec![8, 16])),
+    );
+
+    // Before both domains have >= 3 samples, falls back to static 1.0.
+    for _ in 0..5 {
+        coord.record_execution_observation_with_rho(0, "bfs", 44.0, false, None, 0.30);
+    }
+    assert!((coord.effective_domain_slowdown("bfs", 1) - 1.0).abs() < 1e-9);
+
+    // Feed low-contention observations reflecting Zen 4 (D0, big L3) vs Zen 4c (D1, small L3):
+    // - bfs: 44 ms on D0 vs 50 ms on D1 -> alpha_{bfs, D1} ~= 1.136, alpha_{bfs, D0} == 1.0
+    // - gzip: 360 ms on D0 vs 366 ms on D1 -> alpha_{gzip, D1} ~= 1.017, alpha_{gzip, D0} == 1.0
+    for _ in 0..20 {
+        coord.record_execution_observation_with_rho(0, "bfs", 44.0, false, None, 0.30);
+        coord.record_execution_observation_with_rho(1, "bfs", 50.0, false, None, 0.30);
+        coord.record_execution_observation_with_rho(0, "gzip", 360.0, false, None, 0.30);
+        coord.record_execution_observation_with_rho(1, "gzip", 366.0, false, None, 0.30);
+    }
+    let a_bfs_0 = coord.effective_domain_slowdown("bfs", 0);
+    let a_bfs_1 = coord.effective_domain_slowdown("bfs", 1);
+    let a_gzip_1 = coord.effective_domain_slowdown("gzip", 1);
+    assert!((a_bfs_0 - 1.0).abs() < 1e-9);
+    assert!(
+        (a_bfs_1 - (50.0 / 44.0)).abs() < 0.02,
+        "expected alpha_{{bfs,D1}} ~= 1.136, got {a_bfs_1}"
+    );
+    assert!(
+        (a_gzip_1 - (366.0 / 360.0)).abs() < 0.01,
+        "expected alpha_{{gzip,D1}} ~= 1.017, got {a_gzip_1}"
+    );
+
+    // At equal moderate utilization (rho = 0.25 on both D0=2/8 and D1=4/16):
+    // bfs prefers faster big-L3 D0, while heavy gzip prefers wider D1 (lower marginal externality phi_1).
+    for _ in 0..2 {
+        coord.on_dispatch(0, "bfs", 0.14);
+    }
+    for _ in 0..4 {
+        coord.on_dispatch(1, "bfs", 0.14);
+    }
+    let (bfs_ranked, _) = coord.rank_domains_with_state("bfs", true, &[0, 1], 1);
+    assert_eq!(bfs_ranked[0], 0, "LLC-sensitive bfs must prefer big-L3 D0 at equal rho");
 }

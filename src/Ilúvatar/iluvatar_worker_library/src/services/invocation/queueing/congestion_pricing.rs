@@ -74,6 +74,15 @@ pub const SIGMA_LINEAR_SLOPE: f64 = 0.12;
 /// Superlinear quartic congestion coefficient of `sigma_d(rho)` (`sigma(1.0) = 1.0`).
 pub const SIGMA_SUPERLINEAR_COEFF: f64 = 0.88;
 
+/// Bounds and EWMA parameters for online per-function contention sensitivity `kappa_f`.
+pub const DEFAULT_SENSITIVITY_KAPPA: f64 = 1.0;
+pub const MIN_SENSITIVITY_KAPPA: f64 = 0.25;
+pub const MAX_SENSITIVITY_KAPPA: f64 = 2.50;
+/// Minimum domain utilization `rho` required before updating `kappa_f` (avoids dividing jitter by tiny `sigma_d`).
+pub const SENSITIVITY_MIN_RHO: f64 = 0.45;
+/// EWMA learning rate for `kappa_f` updates.
+pub const SENSITIVITY_EWMA_ALPHA: f64 = 0.10;
+
 // ============================================================================
 // Stage A: Pluggable DomainLoadEstimator Trait + L0 / L1 / L2 Estimators
 // ============================================================================
@@ -1074,12 +1083,15 @@ pub struct InvocationDomainPrice {
     pub state_kind: InvocationStateKind,
 }
 
-/// Read per-domain average max CPU frequency (kHz) from sysfs and convert to relative
-/// slowdown factors `alpha_d = f_max / f_d >= 1.0`. Returns all `1.0`s if frequencies are
+const DEFAULT_SPEED_SLOWDOWN_EXPONENT: f64 = 0.5;
+
+/// Read per-domain average max CPU frequency (kHz) from sysfs and convert to damped relative
+/// slowdown factors `alpha_d = (f_max / f_d)^gamma >= 1.0`. Returns all `1.0`s if frequencies are
 /// unavailable or uniform within 2%.
 fn detect_domain_slowdown_factors(
     flb: &crate::services::resources::fineloadbalancing::FineLoadBalancingStruct,
     num_domains: usize,
+    gamma: f64,
 ) -> (Vec<f64>, Vec<Option<f64>>) {
     let groups = &flb.config.preallocated_groups.groups;
     if groups.len() != num_domains || num_domains <= 1 {
@@ -1115,9 +1127,10 @@ fn detect_domain_slowdown_factors(
     if f_max <= 0.0 || f_min <= 0.0 || (f_max / f_min) <= 1.02 {
         return (vec![1.0; num_domains], freqs_khz);
     }
+    let exp = if gamma.is_finite() { gamma.clamp(0.0, 2.0) } else { DEFAULT_SPEED_SLOWDOWN_EXPONENT };
     let slowdowns = freqs_khz
         .iter()
-        .map(|f| f.map(|v| (f_max / v).max(1.0)).unwrap_or(1.0))
+        .map(|f| f.map(|v| (f_max / v).powf(exp).max(1.0)).unwrap_or(1.0))
         .collect();
     (slowdowns, freqs_khz)
 }
@@ -1136,7 +1149,8 @@ pub fn invocation_price(
     invocation_price_with_speed(domain, s_i_ms, beta, est, pelt, cores_per_domain, state_kind, 1.0)
 }
 
-/// Evaluate `P_i(d)` accounting for domain execution slowdown factor `speed_alpha = f_max / f_d >= 1.0`.
+/// Evaluate `P_i(d)` accounting for domain execution slowdown factor `speed_alpha = (f_max / f_d)^gamma >= 1.0`
+/// and function-specific contention sensitivity `kappa_f` (`sigma_{f,d} = kappa_f * sigma_d(rho)`).
 pub fn invocation_price_with_speed(
     domain: DomainId,
     s_i_ms: f64,
@@ -1147,10 +1161,40 @@ pub fn invocation_price_with_speed(
     state_kind: InvocationStateKind,
     speed_alpha: f64,
 ) -> InvocationDomainPrice {
+    invocation_price_with_speed_and_sensitivity(
+        domain,
+        s_i_ms,
+        beta,
+        est,
+        pelt,
+        cores_per_domain,
+        state_kind,
+        speed_alpha,
+        DEFAULT_SENSITIVITY_KAPPA,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn invocation_price_with_speed_and_sensitivity(
+    domain: DomainId,
+    s_i_ms: f64,
+    beta: f64,
+    est: DomainLoadEstimate,
+    pelt: (Option<f64>, Option<f64>),
+    cores_per_domain: f64,
+    state_kind: InvocationStateKind,
+    speed_alpha: f64,
+    sensitivity_kappa: f64,
+) -> InvocationDomainPrice {
     let alpha = if speed_alpha.is_finite() && speed_alpha >= 1.0 {
         speed_alpha
     } else {
         1.0
+    };
+    let kappa = if sensitivity_kappa.is_finite() {
+        sensitivity_kappa.clamp(MIN_SENSITIVITY_KAPPA, MAX_SENSITIVITY_KAPPA)
+    } else {
+        DEFAULT_SENSITIVITY_KAPPA
     };
     let s_i = s_i_ms.max(MIN_S_I_MS);
     let w_0 = s_i.powf(-beta);
@@ -1159,9 +1203,9 @@ pub fn invocation_price_with_speed(
     let unit = domain_cpu_price(est, cores_per_domain);
     // Relative to the fastest domain (alpha = 1.0), running on a slower domain incurs:
     //   - base compute slowdown stretch `(alpha - 1.0) * s_i`
-    //   - congestion stretch `alpha * sigma_d * s_i`
-    //   - externality `p_d * (alpha * s_i)` over its stretched residency on domain `d`.
-    let private_cost = w_0 * ((alpha - 1.0) + alpha * unit.sigma_d) * s_i;
+    //   - function-specific congestion stretch `alpha * kappa_f * sigma_d * s_i`
+    //   - externality `p_d * (alpha * s_i)` where `p_d = (sum_{j in d} w_j * kappa_j) * phi_d(rho)`.
+    let private_cost = w_0 * ((alpha - 1.0) + alpha * kappa * unit.sigma_d) * s_i;
     let externality_cost = unit.p_d * (s_i * alpha);
     let state_cost = match state_kind {
         InvocationStateKind::WarmLocal => 0.0,
@@ -1216,6 +1260,8 @@ pub struct DispatchPriceSnapshot {
 struct FnStats {
     s_i_ms: f64,
     t_boot_ms: f64,
+    /// Online-learned contention sensitivity multiplier `kappa_f` in `[0.25, 2.50]` (default `1.0`).
+    kappa: f64,
 }
 
 /// Component timings for one successfully completed invocation, in ms.
@@ -1413,6 +1459,7 @@ pub struct PostedPriceInvocationLifecycle {
 pub struct PostedPriceCoordinator {
     estimator: RwLock<Box<dyn DomainLoadEstimator>>,
     fn_state: RwLock<HashMap<String, FnStats>>,
+    domain_fn_s_i: RwLock<HashMap<(String, DomainId), (f64, u32)>>,
     booting_by_fqdn: RwLock<HashMap<String, u32>>,
     pending_warm_claims: RwLock<HashMap<String, usize>>,
     queue: Mutex<PricingQueueState>,
@@ -1426,6 +1473,8 @@ pub struct PostedPriceCoordinator {
     aging_alpha: f64,
     pooled_cold_admission: bool,
     eevdf_nice_hints: bool,
+    online_sensitivity: bool,
+    online_domain_speed: bool,
     cores_per_domain: u32,
     domain_assigned_cores: Vec<u32>,
     domain_slowdowns: Vec<f64>,
@@ -1597,7 +1646,12 @@ impl PostedPriceCoordinator {
             .max(0.0);
         let pooled_cold_admission = config.and_then(|c| c.pooled_cold_admission).unwrap_or(false);
         let eevdf_nice_hints = config.and_then(|c| c.eevdf_nice_hints).unwrap_or(false);
+        let online_sensitivity = config.and_then(|c| c.online_sensitivity).unwrap_or(false);
+        let online_domain_speed = config.and_then(|c| c.online_domain_speed).unwrap_or(false);
         let heterogeneous_speed_aware = config.and_then(|c| c.heterogeneous_speed_aware).unwrap_or(true);
+        let speed_gamma = config
+            .and_then(|c| c.speed_slowdown_exponent)
+            .unwrap_or(DEFAULT_SPEED_SLOWDOWN_EXPONENT);
         let (domain_slowdowns, detected_freqs_khz) = if let Some(override_s) = slowdowns_override {
             let mut s = override_s
                 .into_iter()
@@ -1608,7 +1662,7 @@ impl PostedPriceCoordinator {
             (s, vec![None; num_domains])
         } else if heterogeneous_speed_aware {
             if let Some(flb) = fineloadbalancing.upgrade() {
-                detect_domain_slowdown_factors(&flb, num_domains)
+                detect_domain_slowdown_factors(&flb, num_domains, speed_gamma)
             } else {
                 (vec![1.0; num_domains], vec![None; num_domains])
             }
@@ -1627,6 +1681,7 @@ impl PostedPriceCoordinator {
         Arc::new(Self {
             estimator: RwLock::new(estimator),
             fn_state: RwLock::new(HashMap::new()),
+            domain_fn_s_i: RwLock::new(HashMap::new()),
             booting_by_fqdn: RwLock::new(HashMap::new()),
             pending_warm_claims: RwLock::new(HashMap::new()),
             queue: Mutex::new(PricingQueueState::new()),
@@ -1644,6 +1699,8 @@ impl PostedPriceCoordinator {
             aging_alpha,
             pooled_cold_admission,
             eevdf_nice_hints,
+            online_sensitivity,
+            online_domain_speed,
             cores_per_domain,
             domain_assigned_cores,
             domain_slowdowns,
@@ -1692,6 +1749,57 @@ impl PostedPriceCoordinator {
 
     pub fn eevdf_nice_hints_enabled(&self) -> bool {
         self.eevdf_nice_hints
+    }
+
+    pub fn online_sensitivity_enabled(&self) -> bool {
+        self.online_sensitivity
+    }
+
+    /// Current contention sensitivity `kappa_f` (`1.0` when `online_sensitivity` is disabled).
+    pub fn sensitivity_kappa(&self, fqdn: &str) -> f64 {
+        if !self.online_sensitivity {
+            return DEFAULT_SENSITIVITY_KAPPA;
+        }
+        self.fn_stats(fqdn).kappa
+    }
+
+    pub fn online_domain_speed_enabled(&self) -> bool {
+        self.online_domain_speed
+    }
+
+    /// Effective slowdown `alpha_{f,d} >= 1.0` for `fqdn` on `domain_id`.
+    /// When `online_domain_speed` is enabled and all domains have at least 3 low-contention
+    /// warm samples for `fqdn`, returns `s_hat_{f,d} / min_{d'} s_hat_{f,d'}` clamped to `[1.0, 3.0]`.
+    /// Otherwise falls back to static `domain_slowdown(domain_id)`.
+    pub fn effective_domain_slowdown(&self, fqdn: &str, domain_id: DomainId) -> f64 {
+        const MIN_DOMAIN_SPEED_SAMPLES: u32 = 3;
+        const MAX_ONLINE_DOMAIN_SLOWDOWN: f64 = 3.0;
+        if !self.online_domain_speed || self.num_domains <= 1 {
+            return self.domain_slowdown(domain_id);
+        }
+        let table = self.domain_fn_s_i.read();
+        let mut min_s = f64::INFINITY;
+        let mut target_s = None;
+        for d in 0..self.num_domains {
+            let Some(&(ewma, cnt)) = table.get(&(fqdn.to_string(), d)) else {
+                return self.domain_slowdown(domain_id);
+            };
+            if cnt < MIN_DOMAIN_SPEED_SAMPLES || !ewma.is_finite() || ewma <= 0.0 {
+                return self.domain_slowdown(domain_id);
+            }
+            if ewma < min_s {
+                min_s = ewma;
+            }
+            if d == domain_id {
+                target_s = Some(ewma);
+            }
+        }
+        match target_s {
+            Some(ts) if min_s.is_finite() && min_s > 0.0 => {
+                (ts / min_s).clamp(1.0, MAX_ONLINE_DOMAIN_SLOWDOWN)
+            }
+            _ => self.domain_slowdown(domain_id),
+        }
     }
 
     pub fn inflight_cold_boots_for_fqdn(&self, fqdn: &str) -> u32 {
@@ -1773,7 +1881,11 @@ impl PostedPriceCoordinator {
         } else {
             DEFAULT_T_BOOT_MS
         };
-        FnStats { s_i_ms, t_boot_ms }
+        FnStats {
+            s_i_ms,
+            t_boot_ms,
+            kappa: DEFAULT_SENSITIVITY_KAPPA,
+        }
     }
 
     pub fn priority_weight(&self, fqdn: &str) -> (f64, f64) {
@@ -2003,12 +2115,13 @@ impl PostedPriceCoordinator {
             (s_i, w_0, false)
         };
 
-        let footprint_used = self.on_dispatch(actual_domain, fqdn, w_0);
+        let dispatch_weight = w_0 * self.sensitivity_kappa(fqdn);
+        let footprint_used = self.on_dispatch(actual_domain, fqdn, dispatch_weight);
         let dispatch_guard = PostedPriceDispatchGuard {
             coordinator: self.clone(),
             domain: actual_domain,
             fqdn: fqdn.to_string(),
-            weight: w_0,
+            weight: dispatch_weight,
             footprint_used,
             s_i_ms,
             completed: false,
@@ -2237,6 +2350,11 @@ impl PostedPriceCoordinator {
         let fn_stats = self.fn_stats(fqdn);
         let s_i = fn_stats.s_i_ms;
         let t_boot = fn_stats.t_boot_ms;
+        let kappa_f = if self.online_sensitivity {
+            fn_stats.kappa
+        } else {
+            DEFAULT_SENSITIVITY_KAPPA
+        };
         let n = self.num_domains;
         let rr = (self.rr_counter.fetch_add(1, Ordering::Relaxed) as usize) % n;
         let is_cold = !has_idle;
@@ -2268,7 +2386,7 @@ impl PostedPriceCoordinator {
         let mut candidates = Vec::with_capacity(n);
         for d in 0..n {
             let c_per_dom = self.domain_cores(d) as f64;
-            let alpha_d = self.domain_slowdown(d);
+            let alpha_d = self.effective_domain_slowdown(fqdn, d);
             let est = estimates[d];
             let diag = diags[d];
             let pelt = pelt_vals[d];
@@ -2300,7 +2418,7 @@ impl PostedPriceCoordinator {
                     gamma_create_ms,
                 }
             };
-            let mut cand = invocation_price_with_speed(
+            let mut cand = invocation_price_with_speed_and_sensitivity(
                 d,
                 s_i,
                 self.beta,
@@ -2309,6 +2427,7 @@ impl PostedPriceCoordinator {
                 c_per_dom,
                 state_kind,
                 alpha_d,
+                kappa_f,
             );
             if boot_externality_cost > 0.0 {
                 cand.externality_cost += boot_externality_cost;
@@ -2346,7 +2465,7 @@ impl PostedPriceCoordinator {
 
         let ranked_domains: Vec<DomainId> = order.iter().map(|&idx| candidates[idx].domain).collect();
         let best = &candidates[order[0]];
-        let best_alpha = self.domain_slowdown(best.domain);
+        let best_alpha = self.effective_domain_slowdown(fqdn, best.domain);
         let best_speed_diff = best.w_0 * (best_alpha - 1.0) * best.s_i_ms;
         let host_idle = total_activity.0 == 0 && total_activity.1 == 0;
         let cold_admitted = !is_cold || (best.total_price - best_speed_diff) <= best.benefit_b_i || host_idle;
@@ -2573,7 +2692,7 @@ impl PostedPriceCoordinator {
             .push(sample);
     }
 
-    /// Update per-function `s_i` / `t_boot` EWMAs from realized invocation duration.
+    /// Update per-function `s_i` / `t_boot` / `kappa_f` EWMAs from realized invocation duration.
     /// Does NOT touch in-flight counts (those are handled 1:1 by `PostedPriceDispatchGuard`).
     pub fn record_execution_observation(
         &self,
@@ -2584,16 +2703,102 @@ impl PostedPriceCoordinator {
         cpu_exec_ms: Option<f64>,
     ) {
         let est = self.predict_domain(domain_id);
-        let unit = domain_cpu_price(est, self.domain_cores(domain_id) as f64);
+        self.record_execution_observation_with_rho(
+            domain_id,
+            fqdn,
+            wall_exec_ms,
+            is_cold,
+            cpu_exec_ms,
+            est.effective_rho,
+        );
+    }
+
+    pub fn record_execution_observation_with_rho(
+        &self,
+        domain_id: DomainId,
+        fqdn: &str,
+        wall_exec_ms: f64,
+        is_cold: bool,
+        cpu_exec_ms: Option<f64>,
+        observed_rho: f64,
+    ) {
+        let rho = if observed_rho.is_finite() {
+            observed_rho.max(0.0)
+        } else {
+            0.0
+        };
+        let unit = domain_cpu_price(
+            DomainLoadEstimate {
+                effective_rho: rho,
+                active_weight: 0.0,
+            },
+            self.domain_cores(domain_id) as f64,
+        );
+        let alpha_d = self.domain_slowdown(domain_id);
         let mut stats = self.fn_stats(fqdn);
         if !is_cold {
             let raw_ms = cpu_exec_ms.unwrap_or(wall_exec_ms).max(MIN_S_I_MS);
-            let s_norm = if est.effective_rho <= 1.0 {
-                raw_ms
+            if self.online_sensitivity
+                && stats.s_i_ms >= EXPRESS_LANE_MAX_S_I_MS
+                && rho >= SENSITIVITY_MIN_RHO
+                && unit.sigma_d > 0.0
+            {
+                let expected_base = (alpha_d * stats.s_i_ms).max(MIN_S_I_MS);
+                let obs_stretch = (raw_ms / expected_base - 1.0).max(0.0);
+                let kappa_sample =
+                    (obs_stretch / unit.sigma_d).clamp(MIN_SENSITIVITY_KAPPA, MAX_SENSITIVITY_KAPPA);
+                stats.kappa = ((1.0 - SENSITIVITY_EWMA_ALPHA) * stats.kappa
+                    + SENSITIVITY_EWMA_ALPHA * kappa_sample)
+                    .clamp(MIN_SENSITIVITY_KAPPA, MAX_SENSITIVITY_KAPPA);
+            }
+            let eff_kappa = if self.online_sensitivity {
+                stats.kappa
             } else {
-                (raw_ms / (1.0 + unit.sigma_d)).max(MIN_S_I_MS)
+                DEFAULT_SENSITIVITY_KAPPA
             };
-            stats.s_i_ms = (0.9 * stats.s_i_ms + 0.1 * s_norm).max(MIN_S_I_MS);
+            let s_norm = if rho <= 1.0 {
+                if self.online_sensitivity {
+                    (raw_ms / (alpha_d * (1.0 + eff_kappa * unit.sigma_d))).max(MIN_S_I_MS)
+                } else {
+                    raw_ms
+                }
+            } else {
+                (raw_ms / (alpha_d * (1.0 + eff_kappa * unit.sigma_d))).max(MIN_S_I_MS)
+            };
+            if !self.online_sensitivity || rho <= DEFAULT_UTIL_LOW_CONTENTION_RHO {
+                stats.s_i_ms = (0.9 * stats.s_i_ms + 0.1 * s_norm).max(MIN_S_I_MS);
+            }
+            if self.online_domain_speed
+                && stats.s_i_ms >= EXPRESS_LANE_MAX_S_I_MS
+                && rho <= DEFAULT_UTIL_LOW_CONTENTION_RHO
+            {
+                let debiased_ms = (raw_ms / (1.0 + unit.sigma_d)).max(MIN_S_I_MS);
+                let new_cnt = {
+                    let mut tbl = self.domain_fn_s_i.write();
+                    let entry = tbl
+                        .entry((fqdn.to_string(), domain_id))
+                        .or_insert((debiased_ms, 0));
+                    if entry.1 == 0 {
+                        entry.0 = debiased_ms;
+                    } else {
+                        entry.0 = (0.85 * entry.0 + 0.15 * debiased_ms).max(MIN_S_I_MS);
+                    }
+                    entry.1 = entry.1.saturating_add(1);
+                    entry.1
+                };
+                if new_cnt == 20 || new_cnt % 250 == 0 {
+                    let alphas: Vec<f64> = (0..self.num_domains)
+                        .map(|d| self.effective_domain_slowdown(fqdn, d))
+                        .collect();
+                    info!(
+                        fqdn = %fqdn,
+                        domain_id,
+                        samples = new_cnt,
+                        alphas = ?alphas,
+                        "[congestion_pricing] learned online domain speed alpha"
+                    );
+                }
+            }
         } else if wall_exec_ms.is_finite() && wall_exec_ms > 0.0 {
             stats.t_boot_ms = (0.9 * stats.t_boot_ms + 0.1 * wall_exec_ms).max(1.0);
         }
@@ -2633,6 +2838,24 @@ impl Drop for PostedPriceCoordinator {
                 post_overhead_p95_ms = post.2,
                 "[congestion_pricing] invocation timing summary"
             );
+        }
+        if self.online_sensitivity {
+            let mut fn_entries: Vec<(String, FnStats)> = self
+                .fn_state
+                .read()
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+            fn_entries.sort_by(|a, b| a.0.cmp(&b.0));
+            for (fqdn, st) in fn_entries {
+                info!(
+                    fqdn = %fqdn,
+                    s_i_ms = st.s_i_ms,
+                    t_boot_ms = st.t_boot_ms,
+                    sensitivity_kappa = st.kappa,
+                    "[congestion_pricing] learned function sensitivity"
+                );
+            }
         }
     }
 }
