@@ -1147,3 +1147,190 @@ fn test_portable_domain_counts_and_heterogeneous_cores() {
     assert_eq!(priced_het[0], 0, "d0 with free slots must rank ahead of full 4/4 warm d2");
     assert_eq!(priced_het.len(), 3);
 }
+
+/// 17. Pooled cold-start admission:
+/// - Default (`pooled_cold_admission = None/false`) is disabled.
+/// - With `pooled_cold_admission = true`:
+///   (a) Under moderate domain load + active host boots, a lone scale-out cold invocation is deferred,
+///       while pooled waiting demand clears `P_cold(f, d*)` and selects the least-congested domain `d*`.
+///   (b) An in-flight cold boot (`on_boot_start`) increments `inflight_cold_boots[f]` and host boots,
+///       throttling duplicate concurrent cold boots; `on_boot_end` releases it cleanly.
+///   (c) First replica (`existing_replicas == 0`) or idle host never deadlocks.
+#[test]
+fn test_pooled_cold_admission_aggregation_and_inflight_throttling() {
+    let cmap = worker_char_map();
+    cmap.update("bfs", Chars::CpuWarmTime, 0.052);
+    cmap.update("bfs", Chars::CpuColdTime, 0.190);
+
+    // Default config keeps pooled_cold_admission disabled.
+    let base_coord = PostedPriceCoordinator::with_domain_cores_and_estimator(
+        None,
+        FineLoadBalancingWeak::new(),
+        cmap.clone(),
+        None,
+        vec![6; 4],
+        Box::new(UtilWeightedEstimator::from_config_heterogeneous(vec![6; 4], None)),
+    );
+    assert!(!base_coord.pooled_cold_admission_enabled());
+
+    // Enabled config via JSON deserialization.
+    let cfg: PostedPriceConfig = serde_json::from_str(
+        r#"{"load_estimator":"util_weighted","pooled_cold_admission":true}"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.pooled_cold_admission, Some(true));
+
+    let coord = PostedPriceCoordinator::with_domain_cores_and_estimator(
+        Some(&cfg),
+        FineLoadBalancingWeak::new(),
+        cmap,
+        None,
+        vec![6; 4],
+        Box::new(UtilWeightedEstimator::from_config_heterogeneous(vec![6; 4], Some(&cfg))),
+    );
+    assert!(coord.pooled_cold_admission_enabled());
+
+    // Idle host always admits even for scale-out.
+    let (_, idle_snap) = coord.rank_domains_with_pooled_cold_benefit("bfs", &[], 1, 7.21);
+    assert!(idle_snap.cold_admitted, "idle host must always admit cold boot");
+
+    // Put moderate load on d0..d3 (d2 lightest: 2/6, others 3/6) plus 2 active host boots on d0, d1.
+    for d in 0..4 {
+        let count = if d == 2 { 2 } else { 3 };
+        for _ in 0..count {
+            coord.on_dispatch(d, "bfs", 0.14);
+        }
+    }
+    let mut b0 = coord.start_boot_guard(0, "gzip");
+    let mut b1 = coord.start_boot_guard(1, "pyaes");
+
+    let (s_i, w_0) = coord.priority_weight("bfs");
+    let single_b = w_0 * s_i;
+
+    // Single waiting invocation (existing_replicas = 1) should be deferred under moderate load + 2 host boots.
+    let (ranked_1, snap_1) = coord.rank_domains_with_pooled_cold_benefit("bfs", &[], 1, single_b);
+    assert_eq!(ranked_1[0], 2, "cold boot must choose least-congested domain d2");
+    assert!(
+        !snap_1.cold_admitted,
+        "single scale-out cold arrival should be deferred (price={} vs B1={})",
+        snap_1.candidates[2].total_price,
+        snap_1.benefit_b_i
+    );
+
+    // Pooled demand across 6 waiting invocations clears P_cold(bfs, d2) and admits onto d2.
+    let pooled_b = 6.0 * single_b;
+    let (ranked_pool, snap_pool) = coord.rank_domains_with_pooled_cold_benefit("bfs", &[], 1, pooled_b);
+    assert_eq!(ranked_pool[0], 2);
+    assert!(
+        snap_pool.cold_admitted,
+        "pooled demand (6x) should admit cold boot (price={} vs B_pool={})",
+        snap_pool.candidates[2].total_price,
+        snap_pool.benefit_b_i
+    );
+
+    // Once 1 cold boot for `bfs` is in-flight (`m_f = 1`), host boots rises to 3 and B_pool is halved
+    // (`6 * B1 / (1 + 1) = 3 * B1`), throttling a duplicate concurrent cold boot for `bfs`.
+    let mut bfs_boot = coord.start_boot_guard(2, "bfs");
+    assert_eq!(coord.inflight_cold_boots_for_fqdn("bfs"), 1);
+    let discounted_b = pooled_b / (1.0 + coord.inflight_cold_boots_for_fqdn("bfs") as f64);
+    let (_, snap_dup) = coord.rank_domains_with_pooled_cold_benefit("bfs", &[], 2, discounted_b);
+    assert!(
+        !snap_dup.cold_admitted,
+        "in-flight boot must throttle duplicate concurrent cold boot (price={} vs B_disc={})",
+        snap_dup.candidates[snap_dup.ranked_first].total_price,
+        snap_dup.benefit_b_i
+    );
+
+    // First replica (`existing_replicas == 0`) unlocks warm execution without scale-out boot penalty.
+    let (_, snap_first) = coord.rank_domains_with_pooled_cold_benefit("bfs", &[], 0, single_b);
+    assert!(
+        snap_first.cold_admitted,
+        "first replica (existing_replicas=0) should admit promptly (price={} vs B1={})",
+        snap_first.candidates[snap_first.ranked_first].total_price,
+        snap_first.benefit_b_i
+    );
+
+    bfs_boot.finish_now();
+    assert_eq!(coord.inflight_cold_boots_for_fqdn("bfs"), 0);
+    b0.finish_now();
+    b1.finish_now();
+
+    // Verify RAII warm-claim guard accounting (`finish_now` and `Drop`).
+    assert_eq!(coord.pending_warm_claims_for_fqdn("bfs"), 0);
+    let mut wg1 = coord.start_warm_claim_guard("bfs");
+    assert_eq!(coord.pending_warm_claims_for_fqdn("bfs"), 1);
+    {
+        let _wg2 = coord.start_warm_claim_guard("bfs");
+        assert_eq!(coord.pending_warm_claims_for_fqdn("bfs"), 2);
+    }
+    assert_eq!(coord.pending_warm_claims_for_fqdn("bfs"), 1);
+    wg1.finish_now();
+    assert_eq!(coord.pending_warm_claims_for_fqdn("bfs"), 0);
+}
+
+#[test]
+fn test_heterogeneous_pe_speed_aware_pricing() {
+    let cmap = worker_char_map();
+    // hello ~1.0 ms (high w_0), pyaes ~400.0 ms (low w_0)
+    cmap.update("hello", Chars::CpuWarmTime, 0.001);
+    cmap.update("pyaes", Chars::CpuWarmTime, 0.400);
+    cmap.update("pyaes", Chars::CpuColdTime, 0.250);
+
+    // D0 = 8 P-threads (alpha=1.0), D1 = 16 E-threads (alpha=2.0)
+    let domain_cores = vec![8, 16];
+    let slowdowns = vec![1.0, 2.0];
+    let estimator = Box::new(UnitFootprintEstimator::new_heterogeneous(domain_cores.clone()));
+    let coord = PostedPriceCoordinator::with_domain_cores_slowdowns_and_estimator(
+        None,
+        FineLoadBalancingWeak::new(),
+        cmap,
+        None,
+        domain_cores,
+        Some(slowdowns),
+        estimator,
+    );
+
+    // Load 5 tasks onto D0 (P-cores, rho=5/8=0.625) and 4 tasks onto D1 (E-cores, rho=4/16=0.25).
+    // Give D0 higher active_weight from mixed hello/bfs traffic.
+    for _ in 0..3 {
+        coord.on_dispatch(0, "hello", 1.0);
+    }
+    for _ in 0..2 {
+        coord.on_dispatch(0, "bfs", 0.2);
+    }
+    for _ in 0..4 {
+        coord.on_dispatch(1, "pyaes", 0.05);
+    }
+
+    // Short hello (express lane + regular) stays on P-cores (D0) despite higher rho_0 > rho_1.
+    let express_ranked = coord.rank_domains_express_with_warm(&[0, 1]);
+    assert_eq!(
+        express_ranked[0], 0,
+        "express hello must prefer faster P-core domain D0 when D0 has capacity"
+    );
+    let (hello_ranked, _) = coord.rank_domains_with_state("hello", true, &[0, 1], 1);
+    assert_eq!(
+        hello_ranked[0], 0,
+        "regular hello must stay on P-core domain D0 under moderate P load"
+    );
+
+    // Heavy pyaes (low w_0) pays large externality toll on loaded P-cores and spills to E-cores (D1).
+    let (pyaes_ranked, pyaes_snap) = coord.rank_domains_with_state("pyaes", true, &[0, 1], 1);
+    assert_eq!(
+        pyaes_ranked[0], 1,
+        "low-weight pyaes must spill to E-core domain D1 (D0 price={}, D1 price={})",
+        pyaes_snap.candidates[0].total_price,
+        pyaes_snap.candidates[1].total_price
+    );
+
+    // Cold-start first replica placed onto E-cores when P-cores are busy still admits cleanly.
+    for _ in 0..3 {
+        coord.on_dispatch(0, "hello", 1.0);
+    }
+    let (cold_ranked, cold_snap) = coord.rank_domains_with_state("pyaes", false, &[], 0);
+    assert_eq!(cold_ranked[0], 1);
+    assert!(
+        cold_snap.cold_admitted,
+        "first cold replica onto E-core D1 must admit despite 2x clock slowdown penalty"
+    );
+}

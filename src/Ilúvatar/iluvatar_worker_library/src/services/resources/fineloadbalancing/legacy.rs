@@ -940,6 +940,10 @@ impl DomainStruct {
         self.id as SchedGroupID
     }
 
+    pub fn acquire_cores_overcommit(&self, requested_cores: u32) -> bool {
+        self.mut_data.lock().unwrap().acquire_cores_oc(requested_cores)
+    }
+
     pub fn domain_id(&self) -> DomainId {
         self.id as DomainId
     }

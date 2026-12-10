@@ -545,6 +545,15 @@ pub struct PostedPriceConfig {
     pub observer_kb: Option<f64>,
     /// Symmetric clamp (in core-units) on `b_hat` in L2 observer (default `0.5 * cores_per_domain`).
     pub observer_bias_clamp_cores: Option<f64>,
+    /// Enable pooled cold-start admission across waiting invocations of a function (default false).
+    pub pooled_cold_admission: Option<bool>,
+    /// When running on stock EEVDF (`fineloadbalancing = null`), set per-container cgroup `cpu.weight`
+    /// and thread `nice` values by function runtime class (`hello = -10`, `bfs = 0`, `gzip = +5`, `pyaes = +10`).
+    /// Default false.
+    pub eevdf_nice_hints: Option<bool>,
+    /// Account for heterogeneous CPU domain clock speeds (`scaling_max_freq` -> slowdown `f_max / f_d`)
+    /// when pricing private runtime and externality costs across domains (default true; no-op on homogeneous CPUs).
+    pub heterogeneous_speed_aware: Option<bool>,
     /// Optional legacy calibration block retained for config compatibility.
     pub pricing_calibration: Option<CongestionPricingCalibration>,
 }

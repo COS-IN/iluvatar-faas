@@ -36,6 +36,9 @@ pub const MIGRATION_COST_BOOT_FRACTION: f64 = 0.01;
 pub const DEFAULT_C_MIG_MS: f64 = DEFAULT_T_BOOT_MS * MIGRATION_COST_BOOT_FRACTION;
 /// Domain congestion stretch multiplier applied to `C_boot(d)` above isolated `T_boot`.
 pub const BOOT_CONGESTION_FACTOR: f64 = 0.10;
+/// Host-wide concurrent cold-boot contention stretch slope per active host cold boot
+/// (empirically ~1.97x init stretch at 4-5 concurrent boots under `concurrent_creation = 4`).
+pub const HOST_BOOT_CONTENTION_SLOPE: f64 = 0.25;
 /// Warm functions shorter than this threshold (ms) use the lightweight express-lane placement helper.
 pub const EXPRESS_LANE_MAX_S_I_MS: f64 = 2.0;
 
@@ -1071,7 +1074,55 @@ pub struct InvocationDomainPrice {
     pub state_kind: InvocationStateKind,
 }
 
-/// Evaluate the unified SMC welfare price `P_i(d)` on candidate domain `d`.
+/// Read per-domain average max CPU frequency (kHz) from sysfs and convert to relative
+/// slowdown factors `alpha_d = f_max / f_d >= 1.0`. Returns all `1.0`s if frequencies are
+/// unavailable or uniform within 2%.
+fn detect_domain_slowdown_factors(
+    flb: &crate::services::resources::fineloadbalancing::FineLoadBalancingStruct,
+    num_domains: usize,
+) -> (Vec<f64>, Vec<Option<f64>>) {
+    let groups = &flb.config.preallocated_groups.groups;
+    if groups.len() != num_domains || num_domains <= 1 {
+        return (vec![1.0; num_domains.max(1)], vec![None; num_domains.max(1)]);
+    }
+
+    let mut freqs_khz: Vec<Option<f64>> = Vec::with_capacity(num_domains);
+    for group in groups {
+        let mut sum = 0.0;
+        let mut cnt = 0usize;
+        for &cpu in &group.cores {
+            let scaling_path = format!("/sys/devices/system/cpu/cpu{}/cpufreq/scaling_max_freq", cpu);
+            let info_path = format!("/sys/devices/system/cpu/cpu{}/cpufreq/cpuinfo_max_freq", cpu);
+            let raw = std::fs::read_to_string(&scaling_path)
+                .ok()
+                .or_else(|| std::fs::read_to_string(&info_path).ok());
+            if let Some(val) = raw.and_then(|s| s.trim().parse::<f64>().ok()) {
+                if val.is_finite() && val > 0.0 {
+                    sum += val;
+                    cnt += 1;
+                }
+            }
+        }
+        freqs_khz.push((cnt > 0).then(|| sum / cnt as f64));
+    }
+
+    let known: Vec<f64> = freqs_khz.iter().filter_map(|&v| v).collect();
+    if known.len() < num_domains {
+        return (vec![1.0; num_domains], freqs_khz);
+    }
+    let f_max = known.iter().copied().fold(0.0_f64, f64::max);
+    let f_min = known.iter().copied().fold(f64::INFINITY, f64::min);
+    if f_max <= 0.0 || f_min <= 0.0 || (f_max / f_min) <= 1.02 {
+        return (vec![1.0; num_domains], freqs_khz);
+    }
+    let slowdowns = freqs_khz
+        .iter()
+        .map(|f| f.map(|v| (f_max / v).max(1.0)).unwrap_or(1.0))
+        .collect();
+    (slowdowns, freqs_khz)
+}
+
+/// Evaluate the unified SMC welfare price `P_i(d)` on candidate domain `d` (homogeneous speed = 1.0).
 /// All cost and benefit terms share identical `weight * time` (`ms^(1 - beta)`) welfare units.
 pub fn invocation_price(
     domain: DomainId,
@@ -1082,13 +1133,36 @@ pub fn invocation_price(
     cores_per_domain: f64,
     state_kind: InvocationStateKind,
 ) -> InvocationDomainPrice {
+    invocation_price_with_speed(domain, s_i_ms, beta, est, pelt, cores_per_domain, state_kind, 1.0)
+}
+
+/// Evaluate `P_i(d)` accounting for domain execution slowdown factor `speed_alpha = f_max / f_d >= 1.0`.
+pub fn invocation_price_with_speed(
+    domain: DomainId,
+    s_i_ms: f64,
+    beta: f64,
+    est: DomainLoadEstimate,
+    pelt: (Option<f64>, Option<f64>),
+    cores_per_domain: f64,
+    state_kind: InvocationStateKind,
+    speed_alpha: f64,
+) -> InvocationDomainPrice {
+    let alpha = if speed_alpha.is_finite() && speed_alpha >= 1.0 {
+        speed_alpha
+    } else {
+        1.0
+    };
     let s_i = s_i_ms.max(MIN_S_I_MS);
     let w_0 = s_i.powf(-beta);
     let benefit_b_i = w_0 * s_i;
 
     let unit = domain_cpu_price(est, cores_per_domain);
-    let private_cost = w_0 * unit.sigma_d * s_i;
-    let externality_cost = unit.p_d * s_i;
+    // Relative to the fastest domain (alpha = 1.0), running on a slower domain incurs:
+    //   - base compute slowdown stretch `(alpha - 1.0) * s_i`
+    //   - congestion stretch `alpha * sigma_d * s_i`
+    //   - externality `p_d * (alpha * s_i)` over its stretched residency on domain `d`.
+    let private_cost = w_0 * ((alpha - 1.0) + alpha * unit.sigma_d) * s_i;
+    let externality_cost = unit.p_d * (s_i * alpha);
     let state_cost = match state_kind {
         InvocationStateKind::WarmLocal => 0.0,
         InvocationStateKind::WarmRemote { c_mig_ms } => w_0 * c_mig_ms.max(0.0),
@@ -1301,6 +1375,30 @@ impl Drop for PostedPriceBootGuard {
     }
 }
 
+/// RAII guard for pending warm-container claims between `begin_dispatch` and
+/// `ContainerManager::acquire_container_for_domain`, closing the async TOCTOU window
+/// where multiple dispatches could see the same idle warm container as available.
+pub struct PostedPriceWarmClaimGuard {
+    coordinator: Arc<PostedPriceCoordinator>,
+    fqdn: String,
+    released: bool,
+}
+
+impl PostedPriceWarmClaimGuard {
+    pub fn finish_now(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.coordinator.release_warm_claim(&self.fqdn);
+        }
+    }
+}
+
+impl Drop for PostedPriceWarmClaimGuard {
+    fn drop(&mut self) {
+        self.finish_now();
+    }
+}
+
 /// Bundle of dispatch attribution + lifecycle guards passed into worker execution.
 pub struct PostedPriceInvocationLifecycle {
     pub actual_domain: DomainId,
@@ -1309,12 +1407,14 @@ pub struct PostedPriceInvocationLifecycle {
     pub dispatch_rho: f64,
     pub dispatch_guard: PostedPriceDispatchGuard,
     pub boot_guard: Option<PostedPriceBootGuard>,
+    pub warm_claim_guard: Option<PostedPriceWarmClaimGuard>,
 }
 
 pub struct PostedPriceCoordinator {
     estimator: RwLock<Box<dyn DomainLoadEstimator>>,
     fn_state: RwLock<HashMap<String, FnStats>>,
     booting_by_fqdn: RwLock<HashMap<String, u32>>,
+    pending_warm_claims: RwLock<HashMap<String, usize>>,
     queue: Mutex<PricingQueueState>,
     telemetry: Mutex<TelemetryState>,
     fineloadbalancing: FineLoadBalancingWeak,
@@ -1324,8 +1424,11 @@ pub struct PostedPriceCoordinator {
     c_mig_ms: f64,
     aging_grace_sec: f64,
     aging_alpha: f64,
+    pooled_cold_admission: bool,
+    eevdf_nice_hints: bool,
     cores_per_domain: u32,
     domain_assigned_cores: Vec<u32>,
+    domain_slowdowns: Vec<f64>,
     max_queue_len: usize,
     num_domains: usize,
     rr_counter: AtomicU64,
@@ -1439,6 +1542,26 @@ impl PostedPriceCoordinator {
         domain_assigned_cores: Vec<u32>,
         estimator: Box<dyn DomainLoadEstimator>,
     ) -> Arc<Self> {
+        Self::with_domain_cores_slowdowns_and_estimator(
+            config,
+            fineloadbalancing,
+            cmap,
+            cont_manager,
+            domain_assigned_cores,
+            None,
+            estimator,
+        )
+    }
+
+    pub fn with_domain_cores_slowdowns_and_estimator(
+        config: Option<&PostedPriceConfig>,
+        fineloadbalancing: FineLoadBalancingWeak,
+        cmap: WorkerCharMap,
+        cont_manager: Option<Arc<ContainerManager>>,
+        domain_assigned_cores: Vec<u32>,
+        slowdowns_override: Option<Vec<f64>>,
+        estimator: Box<dyn DomainLoadEstimator>,
+    ) -> Arc<Self> {
         let domain_assigned_cores: Vec<u32> = if domain_assigned_cores.is_empty() {
             vec![config
                 .and_then(|c| c.cores_per_domain)
@@ -1472,11 +1595,40 @@ impl PostedPriceCoordinator {
             .and_then(|c| c.aging_alpha)
             .unwrap_or(DEFAULT_AGING_ALPHA)
             .max(0.0);
+        let pooled_cold_admission = config.and_then(|c| c.pooled_cold_admission).unwrap_or(false);
+        let eevdf_nice_hints = config.and_then(|c| c.eevdf_nice_hints).unwrap_or(false);
+        let heterogeneous_speed_aware = config.and_then(|c| c.heterogeneous_speed_aware).unwrap_or(true);
+        let (domain_slowdowns, detected_freqs_khz) = if let Some(override_s) = slowdowns_override {
+            let mut s = override_s
+                .into_iter()
+                .map(|v| if v.is_finite() && v >= 1.0 { v } else { 1.0 })
+                .collect::<Vec<_>>();
+            s.resize(num_domains, 1.0);
+            s.truncate(num_domains);
+            (s, vec![None; num_domains])
+        } else if heterogeneous_speed_aware {
+            if let Some(flb) = fineloadbalancing.upgrade() {
+                detect_domain_slowdown_factors(&flb, num_domains)
+            } else {
+                (vec![1.0; num_domains], vec![None; num_domains])
+            }
+        } else {
+            (vec![1.0; num_domains], vec![None; num_domains])
+        };
+        if domain_slowdowns.iter().any(|&a| a > 1.01) {
+            info!(
+                domain_slowdowns = ?domain_slowdowns,
+                detected_freqs_khz = ?detected_freqs_khz,
+                domain_assigned_cores = ?domain_assigned_cores,
+                "[posted_price] enabled heterogeneous P/E domain speed pricing"
+            );
+        }
 
         Arc::new(Self {
             estimator: RwLock::new(estimator),
             fn_state: RwLock::new(HashMap::new()),
             booting_by_fqdn: RwLock::new(HashMap::new()),
+            pending_warm_claims: RwLock::new(HashMap::new()),
             queue: Mutex::new(PricingQueueState::new()),
             telemetry: Mutex::new(TelemetryState {
                 invocation_starts: HashMap::new(),
@@ -1490,8 +1642,11 @@ impl PostedPriceCoordinator {
             c_mig_ms,
             aging_grace_sec,
             aging_alpha,
+            pooled_cold_admission,
+            eevdf_nice_hints,
             cores_per_domain,
             domain_assigned_cores,
+            domain_slowdowns,
             max_queue_len,
             num_domains,
             rr_counter: AtomicU64::new(0),
@@ -1519,12 +1674,78 @@ impl PostedPriceCoordinator {
             .unwrap_or(self.cores_per_domain)
     }
 
+    pub fn domain_slowdown(&self, domain: DomainId) -> f64 {
+        self.domain_slowdowns.get(domain).copied().unwrap_or(1.0)
+    }
+
     pub fn beta(&self) -> f64 {
         self.beta
     }
 
     pub fn c_mig_ms(&self) -> f64 {
         self.c_mig_ms
+    }
+
+    pub fn pooled_cold_admission_enabled(&self) -> bool {
+        self.pooled_cold_admission
+    }
+
+    pub fn eevdf_nice_hints_enabled(&self) -> bool {
+        self.eevdf_nice_hints
+    }
+
+    pub fn inflight_cold_boots_for_fqdn(&self, fqdn: &str) -> u32 {
+        self.booting_by_fqdn.read().get(fqdn).copied().unwrap_or(0)
+    }
+
+    pub fn pending_warm_claims_for_fqdn(&self, fqdn: &str) -> usize {
+        self.pending_warm_claims.read().get(fqdn).copied().unwrap_or(0)
+    }
+
+    pub fn start_warm_claim_guard(self: &Arc<Self>, fqdn: &str) -> PostedPriceWarmClaimGuard {
+        *self
+            .pending_warm_claims
+            .write()
+            .entry(fqdn.to_string())
+            .or_insert(0) += 1;
+        PostedPriceWarmClaimGuard {
+            coordinator: self.clone(),
+            fqdn: fqdn.to_string(),
+            released: false,
+        }
+    }
+
+    fn release_warm_claim(&self, fqdn: &str) {
+        let mut claims = self.pending_warm_claims.write();
+        if let Some(cnt) = claims.get_mut(fqdn) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                claims.remove(fqdn);
+            }
+        }
+    }
+
+    /// Pooled cold-boot benefit across waiting invocations `Q_f`:
+    /// `B_pool(f) = (sum_{k in Q_f} w_k * s_i) / (1.0 + m_f)`,
+    /// where `w_k` includes queue aging beyond `aging_grace_sec` and `m_f` is `inflight_cold_boots[f]`.
+    fn pooled_cold_benefit_for_entries(
+        &self,
+        fqdn: &str,
+        deque: &VecDeque<QueuedEntry>,
+        now: Instant,
+        inflight_boots: u32,
+        extra_wait_s: Option<f64>,
+    ) -> f64 {
+        let s_i = self.fn_stats(fqdn).s_i_ms;
+        let mut raw_benefit = 0.0;
+        for entry in deque {
+            let wait_s = now.saturating_duration_since(entry.enqueued_at).as_secs_f64();
+            raw_benefit += self.effective_queue_priority(fqdn, wait_s) * s_i;
+        }
+        if let Some(w_s) = extra_wait_s {
+            raw_benefit += self.effective_queue_priority(fqdn, w_s) * s_i;
+        }
+        raw_benefit / (1.0 + inflight_boots as f64)
     }
 
     fn now_ms(&self) -> f64 {
@@ -1588,7 +1809,9 @@ impl PostedPriceCoordinator {
                 .into_iter()
                 .filter(|&d| d < self.num_domains)
                 .collect();
-            let has_idle = (idle_warm + idle_prewarm) > 0;
+            let pending_claims = self.pending_warm_claims.read().get(fqdn).copied().unwrap_or(0);
+            let effective_idle = (idle_warm + idle_prewarm).saturating_sub(pending_claims);
+            let has_idle = effective_idle > 0;
             // A prewarm container (or container with `last_domain == None`) has no prior domain
             // cache footprint, so placing it on any domain incurs zero migration cost.
             let has_unplaced_idle = has_idle && warm_domains.is_empty();
@@ -1795,6 +2018,11 @@ impl PostedPriceCoordinator {
         } else {
             None
         };
+        let warm_claim_guard = if !is_cold {
+            Some(self.start_warm_claim_guard(fqdn))
+        } else {
+            None
+        };
         let dispatch_rho = self.predict_domain(actual_domain).effective_rho;
 
         if let Some(snap) = snapshot {
@@ -1823,6 +2051,7 @@ impl PostedPriceCoordinator {
             dispatch_rho,
             dispatch_guard,
             boot_guard,
+            warm_claim_guard,
         }
     }
 
@@ -1913,21 +2142,40 @@ impl PostedPriceCoordinator {
 
         // Keep all `n` domains in the returned slice:
         // 1. Domains with `in_flight_count < cores_per_domain` come first (warm & `effective_rho < 1.0`
-        //    preferred, then remaining `< cores_per_domain` domains by ascending `effective_rho`).
-        // 2. Domains with `in_flight_count >= cores_per_domain` are demoted to the back, sorted by
-        //    ascending `effective_rho` so a concurrent completion during `acquire_cores` still picks
-        //    the least-loaded domain and never sees an empty slice.
+        //    preferred, then ordered by speed-adjusted express stretch
+        //    `(alpha_d - 1.0) + alpha_d * sigma_d(effective_rho)`, which equals `sigma_d(effective_rho)`
+        //    — strictly monotonic in `effective_rho` — on homogeneous CPUs).
+        // 2. Domains with `in_flight_count >= cores_per_domain` are demoted to the back.
+        let heterogeneous = self.domain_slowdowns.iter().any(|&a| a > 1.01);
         entries.sort_by(|(da, sa, wa, ea), (db, sb, wb, eb)| {
             let warm_avail_a = *sa && *wa && ea.effective_rho < 1.0;
             let warm_avail_b = *sb && *wb && eb.effective_rho < 1.0;
             let tie_a = (*da + n - rr) % n;
             let tie_b = (*db + n - rr) % n;
-            sb.cmp(sa)
-                .then_with(|| warm_avail_b.cmp(&warm_avail_a))
-                .then_with(|| OrderedFloat(ea.effective_rho).cmp(&OrderedFloat(eb.effective_rho)))
-                .then_with(|| OrderedFloat(ea.active_weight).cmp(&OrderedFloat(eb.active_weight)))
-                .then_with(|| wb.cmp(wa))
-                .then_with(|| tie_a.cmp(&tie_b))
+            if heterogeneous {
+                let alpha_a = self.domain_slowdown(*da);
+                let alpha_b = self.domain_slowdown(*db);
+                let score_a = (alpha_a - 1.0)
+                    + alpha_a * domain_cpu_price(*ea, self.domain_cores(*da) as f64).sigma_d
+                    - if warm_avail_a { 0.02 } else { 0.0 };
+                let score_b = (alpha_b - 1.0)
+                    + alpha_b * domain_cpu_price(*eb, self.domain_cores(*db) as f64).sigma_d
+                    - if warm_avail_b { 0.02 } else { 0.0 };
+                sb.cmp(sa)
+                    .then_with(|| OrderedFloat(score_a.max(0.0)).cmp(&OrderedFloat(score_b.max(0.0))))
+                    .then_with(|| warm_avail_b.cmp(&warm_avail_a))
+                    .then_with(|| OrderedFloat(ea.effective_rho).cmp(&OrderedFloat(eb.effective_rho)))
+                    .then_with(|| OrderedFloat(ea.active_weight).cmp(&OrderedFloat(eb.active_weight)))
+                    .then_with(|| wb.cmp(wa))
+                    .then_with(|| tie_a.cmp(&tie_b))
+            } else {
+                sb.cmp(sa)
+                    .then_with(|| warm_avail_b.cmp(&warm_avail_a))
+                    .then_with(|| OrderedFloat(ea.effective_rho).cmp(&OrderedFloat(eb.effective_rho)))
+                    .then_with(|| OrderedFloat(ea.active_weight).cmp(&OrderedFloat(eb.active_weight)))
+                    .then_with(|| wb.cmp(wa))
+                    .then_with(|| tie_a.cmp(&tie_b))
+            }
         });
         entries.into_iter().map(|(d, _, _, _)| d).collect()
     }
@@ -1943,6 +2191,7 @@ impl PostedPriceCoordinator {
             cont_snap.has_unplaced_idle,
             cont_snap.total_containers + active_boots as usize,
             &warm_domains,
+            None,
         )
     }
 
@@ -1955,7 +2204,25 @@ impl PostedPriceCoordinator {
         existing_replicas: usize,
     ) -> (Vec<DomainId>, DispatchPriceSnapshot) {
         let has_unplaced_idle = has_idle && warm_domains.is_empty();
-        self.rank_domains_inner(fqdn, has_idle, has_unplaced_idle, existing_replicas, warm_domains)
+        self.rank_domains_inner(fqdn, has_idle, has_unplaced_idle, existing_replicas, warm_domains, None)
+    }
+
+    /// Explicit helper for unit testing pooled cold-start admission.
+    pub fn rank_domains_with_pooled_cold_benefit(
+        &self,
+        fqdn: &str,
+        warm_domains: &[DomainId],
+        existing_replicas: usize,
+        pooled_benefit: f64,
+    ) -> (Vec<DomainId>, DispatchPriceSnapshot) {
+        self.rank_domains_inner(
+            fqdn,
+            false,
+            false,
+            existing_replicas,
+            warm_domains,
+            Some(pooled_benefit),
+        )
     }
 
     fn rank_domains_inner(
@@ -1965,6 +2232,7 @@ impl PostedPriceCoordinator {
         has_unplaced_idle: bool,
         existing_replicas: usize,
         warm_domains: &[DomainId],
+        pooled_benefit_override: Option<f64>,
     ) -> (Vec<DomainId>, DispatchPriceSnapshot) {
         let fn_stats = self.fn_stats(fqdn);
         let s_i = fn_stats.s_i_ms;
@@ -1990,13 +2258,22 @@ impl PostedPriceCoordinator {
             (ests, dgs, pelts, slots, activity)
         };
 
+        let active_host_boots = total_activity.1;
+        let host_boot_stretch = if self.pooled_cold_admission {
+            1.0 + HOST_BOOT_CONTENTION_SLOPE * (active_host_boots as f64)
+        } else {
+            1.0
+        };
+
         let mut candidates = Vec::with_capacity(n);
         for d in 0..n {
             let c_per_dom = self.domain_cores(d) as f64;
+            let alpha_d = self.domain_slowdown(d);
             let est = estimates[d];
             let diag = diags[d];
             let pelt = pelt_vals[d];
             let unit = domain_cpu_price(est, c_per_dom);
+            let mut boot_externality_cost = 0.0;
             let state_kind = if has_idle {
                 if has_unplaced_idle || warm_domains.contains(&d) {
                     InvocationStateKind::WarmLocal
@@ -2006,12 +2283,16 @@ impl PostedPriceCoordinator {
                     }
                 }
             } else {
-                let c_boot_ms = t_boot * (1.0 + BOOT_CONGESTION_FACTOR * unit.sigma_d);
+                let c_boot_ms = t_boot * (1.0 + BOOT_CONGESTION_FACTOR * unit.sigma_d) * host_boot_stretch;
                 // First replica unlocks warm execution (`Gamma_create = C_boot(d)`);
                 // scale-out replicas credit baseline isolated `T_boot`, leaving congestion stretch.
                 let gamma_create_ms = if existing_replicas == 0 {
                     c_boot_ms
                 } else {
+                    if self.pooled_cold_admission {
+                        // Scale-out cold boot incurs domain congestion externality over `c_boot_ms`.
+                        boot_externality_cost = unit.p_d * c_boot_ms * alpha_d;
+                    }
                     t_boot
                 };
                 InvocationStateKind::ColdBoot {
@@ -2019,7 +2300,7 @@ impl PostedPriceCoordinator {
                     gamma_create_ms,
                 }
             };
-            let mut cand = invocation_price(
+            let mut cand = invocation_price_with_speed(
                 d,
                 s_i,
                 self.beta,
@@ -2027,7 +2308,20 @@ impl PostedPriceCoordinator {
                 pelt,
                 c_per_dom,
                 state_kind,
+                alpha_d,
             );
+            if boot_externality_cost > 0.0 {
+                cand.externality_cost += boot_externality_cost;
+                cand.total_price += boot_externality_cost;
+            }
+            if is_cold {
+                if let Some(b_pool) = pooled_benefit_override {
+                    cand.benefit_b_i = b_pool;
+                }
+            }
+            if cand.benefit_b_i > 0.0 {
+                cand.toll_to_benefit = cand.total_price / cand.benefit_b_i;
+            }
             cand.l1_rho = diag.l1_rho;
             cand.bias_cores = diag.bias_cores;
             cand.pred_pelt_cores = diag.pred_pelt_cores;
@@ -2052,8 +2346,10 @@ impl PostedPriceCoordinator {
 
         let ranked_domains: Vec<DomainId> = order.iter().map(|&idx| candidates[idx].domain).collect();
         let best = &candidates[order[0]];
+        let best_alpha = self.domain_slowdown(best.domain);
+        let best_speed_diff = best.w_0 * (best_alpha - 1.0) * best.s_i_ms;
         let host_idle = total_activity.0 == 0 && total_activity.1 == 0;
-        let cold_admitted = !is_cold || best.total_price <= best.benefit_b_i || host_idle;
+        let cold_admitted = !is_cold || (best.total_price - best_speed_diff) <= best.benefit_b_i || host_idle;
 
         let snapshot = DispatchPriceSnapshot {
             ranked_first: best.domain,
@@ -2082,28 +2378,66 @@ impl PostedPriceCoordinator {
             return (ranked, None);
         }
         let active_boots = self.booting_by_fqdn.read().get(fqdn).copied().unwrap_or(0);
+        let pooled_benefit = if self.pooled_cold_admission && !cont_snap.has_idle {
+            let now = Instant::now();
+            let item_wait_s = self
+                .telemetry
+                .lock()
+                .invocation_starts
+                .get(&item.tid)
+                .map(|t| now.saturating_duration_since(*t).as_secs_f64())
+                .unwrap_or(0.0);
+            let q = self.queue.lock();
+            if let Some(deque) = q.by_fqdn.get(fqdn) {
+                Some(self.pooled_cold_benefit_for_entries(
+                    fqdn,
+                    deque,
+                    now,
+                    active_boots,
+                    Some(item_wait_s),
+                ))
+            } else {
+                let s_i = self.fn_stats(fqdn).s_i_ms;
+                let w_item = self.effective_queue_priority(fqdn, item_wait_s);
+                Some((w_item * s_i) / (1.0 + active_boots as f64))
+            }
+        } else {
+            None
+        };
         let (ranked, snapshot) = self.rank_domains_inner(
             fqdn,
             cont_snap.has_idle,
             cont_snap.has_unplaced_idle,
             cont_snap.total_containers + active_boots as usize,
             &warm_domains,
+            pooled_benefit,
         );
         (ranked, Some(snapshot))
     }
 
-    fn is_fqdn_dispatchable(&self, fqdn: &str) -> bool {
+    fn is_fqdn_dispatchable(
+        &self,
+        fqdn: &str,
+        deque: &VecDeque<QueuedEntry>,
+        now: Instant,
+    ) -> bool {
         let (cont_snap, warm_domains) = self.container_snapshot(fqdn);
         if cont_snap.has_idle {
             return true;
         }
         let active_boots = self.booting_by_fqdn.read().get(fqdn).copied().unwrap_or(0);
+        let pooled_benefit = if self.pooled_cold_admission {
+            Some(self.pooled_cold_benefit_for_entries(fqdn, deque, now, active_boots, None))
+        } else {
+            None
+        };
         let (_, snap) = self.rank_domains_inner(
             fqdn,
             false,
             false,
             cont_snap.total_containers + active_boots as usize,
             &warm_domains,
+            pooled_benefit,
         );
         snap.cold_admitted
     }
@@ -2136,8 +2470,10 @@ impl PostedPriceCoordinator {
         });
 
         for (fqdn, _, _, _) in fqdn_heads {
-            if self.is_fqdn_dispatchable(fqdn) {
-                return Some(fqdn.clone());
+            if let Some(deque) = q.by_fqdn.get(fqdn) {
+                if self.is_fqdn_dispatchable(fqdn, deque, now) {
+                    return Some(fqdn.clone());
+                }
             }
         }
         None
@@ -2268,6 +2604,7 @@ impl PostedPriceCoordinator {
 impl Drop for PostedPriceCoordinator {
     fn drop(&mut self) {
         let tel = self.telemetry.lock();
+	//FIX: dont assume these function-names, use fqdns!  
         for class in ["hello", "graph-bfs", "gzip", "pyaes", "other"] {
             let Some(samples) = tel.timing_samples.get(class) else {
                 continue;

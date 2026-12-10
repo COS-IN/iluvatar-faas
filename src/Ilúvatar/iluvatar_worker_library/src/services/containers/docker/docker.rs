@@ -17,7 +17,7 @@ use bollard::{
     },
     image::{CreateImageOptions, ListImagesOptions},
 };
-use dashmap::DashSet;
+use dashmap::{DashMap, DashSet};
 use futures::StreamExt;
 use guid_create::GUID;
 use iluvatar_library::clock::now;
@@ -27,7 +27,7 @@ use iluvatar_library::{
     bail_error, bail_error_value, error_value,
     transaction::TransactionId,
     types::{Compute, Isolation, MemSizeMb},
-    utils::port::free_local_port,
+    utils::port::{free_local_port, Port},
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -62,6 +62,8 @@ pub struct DockerIsolation {
     limits_config: Arc<FunctionLimits>,
     creation_sem: Option<tokio::sync::Semaphore>,
     pulled_images: DashSet<String>,
+    reserved_ports: DashSet<Port>,
+    container_ports: DashMap<String, (Port, Port)>,
     docker_api: Docker,
     docker_config: Option<DockerConfig>,
     minio_config: Option<MinioConfig>,
@@ -106,9 +108,28 @@ impl DockerIsolation {
             docker_config,
             creation_sem: sem,
             pulled_images: DashSet::new(),
+            reserved_ports: DashSet::new(),
+            container_ports: DashMap::new(),
             docker_api: docker,
             minio_config,
         })
+    }
+
+    fn allocate_unique_port(&self) -> Result<Port> {
+        for _ in 0..64 {
+            let p = free_local_port()?;
+            if self.reserved_ports.insert(p) {
+                return Ok(p);
+            }
+        }
+        anyhow::bail!("Failed to allocate unique free local port after 64 attempts")
+    }
+
+    fn release_container_ports(&self, cid: &str) {
+        if let Some((_, (tcp_port, udp_port))) = self.container_ports.remove(cid) {
+            self.reserved_ports.remove(&tcp_port);
+            self.reserved_ports.remove(&udp_port);
+        }
     }
 
     pub async fn docker_run(
@@ -295,45 +316,9 @@ impl ContainerIsolationService for DockerIsolation {
         if !iso.eq(&Isolation::DOCKER) {
             error_value!("Only supports docker Isolation, now {:?}", iso, device_resource);
         }
-        let mut env = vec![];
-        let cid = format!("{}-{}", fqdn, GUID::rand());
-        let port = match free_local_port() {
-            Ok(p) => p,
-            Err(e) => return err_val(e, device_resource),
-        };
 
-        let gunicorn_args = format!(
-            "GUNICORN_CMD_ARGS=--workers=1 --timeout={} --bind=0.0.0.0:{}",
-            &self.limits_config.timeout_sec, port
-        );
-        env.push(gunicorn_args);
-        let mut ports = HashMap::new();
-        ports.insert(
-            format!("{}/tcp", port),
-            Some(vec![PortBinding {
-                host_ip: Some("".to_string()),
-                host_port: Some(port.to_string()),
-            }]),
-        );
-        env.push(format!("__IL_PORT={}", port));
-        env.push(format!("__IL_SOCKET={}", "/iluvatar/sockets/sock"));
-
-        let udp_port = match free_local_port() {
-            Ok(p) => p,
-            Err(e) => return err_val(e, device_resource),
-        };
-
-        ports.insert(
-            format!("{}/udp", udp_port),
-            Some(vec![PortBinding {
-                host_ip: Some("".to_string()),
-                host_port: Some(udp_port.to_string()),
-            }]),
-        );
-
-        let il_udp_port = format!("__IL_UDP_PORT={}", udp_port);
-        env.push(il_udp_port);
-
+        // Acquire creation semaphore BEFORE allocating ephemeral host ports so queued
+        // creations do not hold unreserved port numbers across long semaphore waits.
         let permit = match &self.creation_sem {
             Some(sem) => match sem.acquire().await {
                 Ok(p) => {
@@ -347,29 +332,112 @@ impl ContainerIsolationService for DockerIsolation {
             None => None,
         };
 
-        info!(tid = tid, cid = cid, "launching container");
-        if let Err(e) = self
-            .docker_run(
-                tid,
-                image_name,
-                cid.as_str(),
-                env,
-                mem_limit_mb,
-                cpus,
-                &device_resource,
-                Some(ports),
-                None,
-                None,
-            )
-            .await
-        {
-            bail_error_value!(error=%e, tid=tid, "Error trying to acquire docker creation semaphore", device_resource);
+        const MAX_PORT_RETRIES: usize = 3;
+        let mut launched: Option<(String, Port, Port)> = None;
+        for attempt in 1..=MAX_PORT_RETRIES {
+            let cid = format!("{}-{}", fqdn, GUID::rand());
+            let port = match self.allocate_unique_port() {
+                Ok(p) => p,
+                Err(e) => return err_val(e, device_resource),
+            };
+            let udp_port = match self.allocate_unique_port() {
+                Ok(p) => p,
+                Err(e) => {
+                    self.reserved_ports.remove(&port);
+                    return err_val(e, device_resource);
+                },
+            };
+
+            let mut env = vec![];
+            let gunicorn_args = format!(
+                "GUNICORN_CMD_ARGS=--workers=1 --timeout={} --bind=0.0.0.0:{}",
+                &self.limits_config.timeout_sec, port
+            );
+            env.push(gunicorn_args);
+            let mut ports = HashMap::new();
+            ports.insert(
+                format!("{}/tcp", port),
+                Some(vec![PortBinding {
+                    host_ip: Some("".to_string()),
+                    host_port: Some(port.to_string()),
+                }]),
+            );
+            env.push(format!("__IL_PORT={}", port));
+            env.push(format!("__IL_SOCKET={}", "/iluvatar/sockets/sock"));
+            ports.insert(
+                format!("{}/udp", udp_port),
+                Some(vec![PortBinding {
+                    host_ip: Some("".to_string()),
+                    host_port: Some(udp_port.to_string()),
+                }]),
+            );
+            env.push(format!("__IL_UDP_PORT={}", udp_port));
+
+            info!(tid = tid, cid = cid, "launching container");
+            match self
+                .docker_run(
+                    tid,
+                    image_name,
+                    cid.as_str(),
+                    env,
+                    mem_limit_mb,
+                    cpus,
+                    &device_resource,
+                    Some(ports),
+                    None,
+                    None,
+                )
+                .await
+            {
+                Ok(_) => {
+                    self.container_ports.insert(cid.clone(), (port, udp_port));
+                    launched = Some((cid, port, udp_port));
+                    break;
+                },
+                Err(e) => {
+                    self.reserved_ports.remove(&port);
+                    self.reserved_ports.remove(&udp_port);
+                    let err_str = format!("{:#}", e);
+                    let port_collision = err_str.contains("port is already allocated")
+                        || err_str.contains("address already in use");
+                    if port_collision && attempt < MAX_PORT_RETRIES {
+                        warn!(
+                            tid = tid,
+                            cid = cid,
+                            port = port,
+                            udp_port = udp_port,
+                            attempt = attempt,
+                            "Docker host port collision during container start; cleaning up and retrying with fresh ports"
+                        );
+                        let _ = self
+                            .docker_api
+                            .remove_container(
+                                cid.as_str(),
+                                Some(RemoveContainerOptions {
+                                    force: true,
+                                    v: true,
+                                    link: false,
+                                }),
+                            )
+                            .await;
+                        continue;
+                    }
+                    bail_error_value!(error=%e, tid=tid, "Error running docker container", device_resource);
+                },
+            }
+        }
+
+        let (cid, port, udp_port) = match launched {
+            Some(v) => v,
+            None => {
+                error_value!("Failed to launch docker container after port retries", device_resource);
+            },
         };
 
         drop(permit);
         unsafe {
             let c = match DockerContainer::new(
-                cid,
+                cid.clone(),
                 port,
                 "0.0.0.0".to_string(),
                 std::num::NonZeroU32::new_unchecked(parallel_invokes),
@@ -384,7 +452,12 @@ impl ContainerIsolationService for DockerIsolation {
             .await
             {
                 Ok(c) => c,
-                Err((e, d)) => return err_val(e, d),
+                Err((e, d)) => {
+                    self.release_container_ports(&cid);
+                    self.reserved_ports.remove(&port);
+                    self.reserved_ports.remove(&udp_port);
+                    return err_val(e, d);
+                },
             };
             Ok(Arc::new(c))
         }
@@ -397,14 +470,17 @@ impl ContainerIsolationService for DockerIsolation {
             v: true,
             link: false,
         };
-        match self
+        let cid = container.container_id().clone();
+        let res = match self
             .docker_api
-            .remove_container(container.container_id().as_str(), Some(options))
+            .remove_container(cid.as_str(), Some(options))
             .await
         {
             Ok(_) => Ok(()),
             Err(e) => bail_error!(tid=tid, error=%e, "Failed to remove Docker container"),
-        }
+        };
+        self.release_container_ports(&cid);
+        res
     }
 
     async fn prepare_function_registration(
