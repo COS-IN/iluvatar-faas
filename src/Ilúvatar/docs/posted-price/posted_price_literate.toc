@@ -1,0 +1,35 @@
+\contentsline {chapter}{\numberline {1}Economic and Optimal-Control Foundations}{1}{chapter.1}%
+\contentsline {section}{\numberline {1.1}Social Welfare Objective, $\beta $-Weights, and Deadband Aging}{1}{section.1.1}%
+\contentsline {paragraph}{Queue priority with starvation deadband ($w_{\text {eff}}$ vs.\ $w_0$).}{1}{equation.1.1.1}%
+\contentsline {section}{\numberline {1.2}Convex Stretch, Queueing Justification, and Pigouvian Externality}{2}{section.1.2}%
+\contentsline {paragraph}{Why $0.12\,\rho + 0.88\,\rho ^4$?}{2}{equation.1.2.5}%
+\contentsline {paragraph}{Optional per-function sensitivity ($\kappa _f$).}{2}{equation.1.2.5}%
+\contentsline {section}{\numberline {1.3}Unified Invocation Price and Heterogeneous Domain Speed}{2}{section.1.3}%
+\contentsline {section}{\numberline {1.4}Optimal-Control View of Cold Starts (Tobin's $q$)}{3}{section.1.4}%
+\contentsline {subsection}{\numberline {1.4.1}Why Flow Pricing Fails for Cold Starts}{3}{subsection.1.4.1}%
+\contentsline {subsection}{\numberline {1.4.2}Capital-Stock Dynamics and Tobin's $q$ Rule}{3}{subsection.1.4.2}%
+\contentsline {subsection}{\numberline {1.4.3}Mapping Optimal Control to $B_{\text {pool}}$ and $P_{\text {cold}}(f, d)$}{4}{subsection.1.4.3}%
+\contentsline {paragraph}{1. Shadow value of a replica ($q_f \approx B_{\text {pool}}$):}{4}{subsection.1.4.3}%
+\contentsline {paragraph}{2. Full cold posted price $P_{\text {cold}}(f, d)$ (uses both $s_i$ and $T_{\text {boot}}$):}{4}{equation.1.4.9}%
+\contentsline {paragraph}{3. Admission rule:}{4}{equation.1.4.10}%
+\contentsline {chapter}{\numberline {2}Architecture and Request Lifecycle}{6}{chapter.2}%
+\contentsline {section}{\numberline {2.1}Configuration Schema (\texttt {PostedPriceConfig})}{6}{section.2.1}%
+\contentsline {chapter}{\numberline {3}Stage A: Domain Load and Footprint Estimators}{8}{chapter.3}%
+\contentsline {section}{\numberline {3.1}L0 Baseline: \texttt {UnitFootprintEstimator}}{9}{section.3.1}%
+\contentsline {section}{\numberline {3.2}L1 Estimator: \texttt {UtilWeightedEstimator} (Primary Production Model)}{10}{section.3.2}%
+\contentsline {section}{\numberline {3.3}L2 Estimator: \texttt {PeltBiasObserverEstimator} and Why L1 Won}{13}{section.3.3}%
+\contentsline {chapter}{\numberline {4}Stages B \& C: Unit Pricer, Shopper, and Non-HOL Queueing}{16}{chapter.4}%
+\contentsline {section}{\numberline {4.1}Stage B: Pure Narrow-Waist Unit Pricer}{16}{section.4.1}%
+\contentsline {section}{\numberline {4.2}Stage C: Heterogeneous Speed Detection and Invocation Pricing}{17}{section.4.2}%
+\contentsline {section}{\numberline {4.3}Express Lane vs.\ Full Dispatch Ranking}{19}{section.4.3}%
+\contentsline {section}{\numberline {4.4}Queue Ordering, 1.5 s Deadband Aging, and Non-HOL Cold Deferral}{22}{section.4.4}%
+\contentsline {chapter}{\numberline {5}Concurrency Control, RAII Symmetry, and Race Fixes}{26}{chapter.5}%
+\contentsline {section}{\numberline {5.1}Exact Attribution Symmetry via RAII Guards}{26}{section.5.1}%
+\contentsline {section}{\numberline {5.2}Late-Binding Dispatch Loop (\texttt {cpu\_\allowbreak q\_\allowbreak invoke.rs})}{28}{section.5.2}%
+\contentsline {section}{\numberline {5.3}Eliminating the Docker Host-Port Allocation Race}{32}{section.5.3}%
+\contentsline {chapter}{\numberline {6}Core Permits and Kernel Enforcement (EEVDF vs.\ sched\_\allowbreak ext)}{35}{chapter.6}%
+\contentsline {section}{\numberline {6.1}Oversubscribed Core Permits (\texttt {cpu.rs})}{35}{section.6.1}%
+\contentsline {section}{\numberline {6.2}Stock EEVDF Priority Hints (\texttt {cpu.weight} and \texttt {nice})}{35}{section.6.2}%
+\contentsline {section}{\numberline {6.3}\texttt {sched\_\allowbreak ext} BPF Data Path (\texttt {iluvatar\_\allowbreak finesched})}{37}{section.6.3}%
+\contentsline {chapter}{\numberline {7}Empirical Ablation Summary}{41}{chapter.7}%
+\contentsline {section}{\numberline {7.1}Synthesis of Architectural Takeaways}{41}{section.7.1}%

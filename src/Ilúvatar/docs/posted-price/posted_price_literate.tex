@@ -1,0 +1,566 @@
+% !TEX program = pdflatex
+\documentclass[10pt]{report}
+
+% Native 3:4 portrait aspect ratio tuned for 10.3" e-ink (reMarkable 2 / Paper Pro)
+\usepackage[
+  paperwidth=6.2in,
+  paperheight=8.3in,
+  top=0.45in,
+  bottom=0.45in,
+  left=0.42in,
+  right=0.42in,
+  footskip=0.22in,
+  headheight=12pt,
+  headsep=0.14in
+]{geometry}
+
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit}
+\usepackage{listings}
+\usepackage{hyperref}
+
+% Fonts: clean TeX Gyre Pagella serif + scaled TeX Gyre Cursor mono (has bold + italic)
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{tgpagella}
+\usepackage[scale=0.83]{tgcursor}
+\usepackage{microtype}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=black,
+  urlcolor=black,
+  citecolor=black,
+  pdftitle={Posted-Price Scheduling in Iluvatar FaaS: Model and Annotated Code},
+  pdfauthor={Prateek Sharma et al.}
+}
+
+% Compact spacing tailored for 6.2 x 8.3 e-ink screen
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.45em}
+\setlength{\emergencystretch}{2em}
+\setlist{nosep,leftmargin=1.4em}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\itshape Posted-Price Scheduling in Il\'uvatar}
+\fancyhead[R]{\footnotesize\itshape \nouppercase{\leftmark}}
+\fancyfoot[C]{\footnotesize\thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+\renewcommand{\footrulewidth}{0pt}
+
+% Chapter & section formatting without bloated whitespace
+\usepackage{titlesec}
+\titleformat{\chapter}[display]
+  {\normalfont\Large\bfseries}
+  {\small\MakeUppercase{\chaptertitlename} \thechapter}{0.2em}{\Large\bfseries}
+\titlespacing*{\chapter}{0pt}{-0.3em}{0.6em}
+\titleformat{\section}{\normalfont\large\bfseries}{\thesection}{0.5em}{}
+\titlespacing*{\section}{0pt}{0.7em}{0.25em}
+\titleformat{\subsection}{\normalfont\normalsize\bfseries}{\thesubsection}{0.5em}{}
+\titlespacing*{\subsection}{0pt}{0.5em}{0.15em}
+
+% Pure font-based code differentiation: NO background colors, minimal highlighting (bold keywords, italic comments)
+\lstdefinelanguage{Rust}{
+  keywords={pub,fn,struct,enum,impl,trait,let,mut,if,else,match,for,in,while,loop,return,break,continue,use,mod,type,const,static,async,await,as,where,true,false,Some,None,Ok,Err,Self,self,move,ref},
+  sensitive=true,
+  comment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]"
+}
+
+\lstset{
+  basicstyle=\ttfamily\fontsize{7.2}{8.6}\selectfont,
+  keywordstyle=\bfseries,
+  commentstyle=\itshape,
+  stringstyle=\ttfamily,
+  identifierstyle=\ttfamily,
+  showstringspaces=false,
+  breaklines=true,
+  breakatwhitespace=true,
+  breakindent=1.4em,
+  columns=fullflexible,
+  keepspaces=true,
+  frame=leftline,
+  framerule=0.5pt,
+  framesep=5pt,
+  xleftmargin=7pt,
+  aboveskip=0.35em,
+  belowskip=0.55em,
+  tabsize=4
+}
+
+\newcommand{\code}[1]{\texttt{#1}}
+\let\origunderscore\_
+\renewcommand{\_}{\origunderscore\allowbreak}
+\newcommand{\chunk}[3]{%
+  \vspace{0.2em}\noindent{\footnotesize\textbf{Code Chunk --- #1}}\par\vspace{-0.2em}%
+  \lstinputlisting[language=#2]{snippets/#3}%
+}
+\newenvironment{designnote}[1]{%
+  \vspace{0.25em}\noindent\hrulefill\par\vspace{-0.1em}%
+  \noindent{\small\textbf{Design Note: #1}}\par\small%
+}{%
+  \vspace{-0.25em}\noindent\hrulefill\vspace{0.25em}\par%
+}
+
+\begin{document}
+
+\begin{titlepage}
+\thispagestyle{empty}
+\pagenumbering{roman}
+\vspace*{0.9in}
+{\LARGE\bfseries Late-Binding Social Marginal Cost\\Posted-Price Scheduling in Il\'uvatar\par}
+\vspace{0.6em}
+{\large\itshape A Literate-Programming Monograph: Mathematical Model, Control Architecture, Annotated Implementation, and Empirical Lessons\par}
+\vspace{1.2em}
+\hrule height 0.6pt
+\vspace{1.0em}
+\noindent
+This document presents a self-contained literate walkthrough of Il\'uvatar's \code{posted\_price} CPU scheduler (\code{late-binding-smc}). Rather than treating admission, queueing, container cold starts, domain placement, and kernel enforcement as separate heuristics, the scheduler unifies all five behind a single Pigouvian social-marginal-cost price evaluated at late dispatch binding.
+
+\vspace{0.8em}
+\noindent\textbf{Primary source modules annotated:}
+\begin{itemize}
+  \item \code{queueing/congestion\_pricing.rs} --- Estimators (\code{L0/L1/L2}), narrow-waist pricer, shopper, non-HOL queue, pooled cold admission, RAII guards.
+  \item \code{invocation/cpu\_q\_invoke.rs} --- Late-binding dispatch loop, container acquisition, execution feedback.
+  \item \code{worker\_api/worker\_config.rs} --- Typed runtime knobs (\code{PostedPriceConfig}).
+  \item \code{resources/cpu.rs} \& \code{containers/docker/docker.rs} --- Domain permits, overcommit fallback, EEVDF \code{cpu.weight}/\code{nice} hints, and host-port reservation.
+  \item \code{iluvatar\_finesched/src/bpf/} --- SMT-aware \code{sched\_ext} idle-core selection, vtime enqueueing, and DSQ work-stealing.
+\end{itemize}
+\vfill
+\noindent{\footnotesize Formatted for 10.3\textquotedbl{} e-ink portrait reading ($6.2\text{ in} \times 8.3\text{ in}$). Source slices are automatically extracted directly from the repository tree.}
+\end{titlepage}
+
+\tableofcontents
+\clearpage
+\pagenumbering{arabic}
+
+% ============================================================================
+\chapter{Economic and Optimal-Control Foundations}
+% ============================================================================
+
+Serverless FaaS workers face a coupled three-resource scheduling problem under sub-second Poisson and MMPP bursts:
+\begin{enumerate}
+  \item \textbf{Dispatch queueing:} A $2\text{ ms}$ \code{hello} and a $450\text{ ms}$ \code{pyaes} arrive concurrently into finite core permits ($C_{\text{permits}}$). FCFS ordering creates severe head-of-line blocking; static kernel priorities alone cannot prevent FCFS permit exhaustion or container storms.
+  \item \textbf{Cold-start stock vs.\ flow:} Booting a cold Docker container takes $T_{\text{boot}} \approx 200\text{--}850\text{ ms}$, holds host-level creation concurrency, and stretches sibling boots. Booting aggressively per isolated arrival causes container storms; holding too conservatively stalls warm capacity build-up.
+  \item \textbf{Kernel execution:} Warm containers share physical cores, SMT siblings, L3 cache domains, and package power caps across homogeneous or asymmetric P/E cores.
+\end{enumerate}
+
+The core design principle of \code{posted\_price} is to derive admission, queue priority, cold-boot investment, and domain routing from \emph{one} welfare objective using common units ($\text{weight} \times \text{time} = \text{ms}^{1-\beta}$).
+
+\section{Social Welfare Objective, \texorpdfstring{$\beta$}{beta}-Weights, and Deadband Aging}
+
+Suppose invocation $i$ has estimated nominal warm service duration $s_i > 0$ (in ms) and completes with end-to-end latency $L_i$. We maximize cumulative net social welfare (equivalently, minimize weighted completion delay):
+\begin{equation}
+\min \sum_i w_0(i)\, L_i, \qquad w_0(i) = s_i^{-\beta}, \qquad \beta \in [0, 1].
+\end{equation}
+Default $\beta = 0.5$ sits halfway between pure latency neutrality ($\beta = 0$, $w_0 = 1$) and pure weighted-shortest-job-first / slowdown ($w/\mu \propto s_i^{-1}$ at $\beta = 1$):
+\begin{itemize}
+  \item A $2\text{ ms}$ function (\code{hello}) gets $w_0 = 2^{-0.5} = 0.707$, while a $400\text{ ms}$ function (\code{pyaes}) gets $w_0 = 400^{-0.5} = 0.050$ --- a $14.1\times$ higher urgency per millisecond without starving long jobs.
+  \item An invocation's intrinsic execution value (normalized benefit) is $B_i = w_0 s_i = s_i^{1-\beta}$ ($\text{ms}^{1-\beta}$). Every price term below shares these exact same units.
+\end{itemize}
+
+\paragraph{Queue priority with starvation deadband ($w_{\text{eff}}$ vs.\ $w_0$).}
+Inside \code{pricing\_queue}, requests are ordered by an aged effective priority $w_{\text{eff}}$ with a starvation deadband $g_{\text{age}} = 1.5\text{ s}$ (\code{aging\_grace\_sec}) and linear ramp $\alpha_{\text{age}} = 0.5\text{ s}^{-1}$ (\code{aging\_alpha}):
+\begin{equation}
+w_{\text{eff}}(k) = w_0 \cdot \Bigl(1 + \alpha_{\text{age}}\, \max\bigl(0,\; \text{wait}_k - g_{\text{age}}\bigr)\Bigr).
+\end{equation}
+While $\text{wait}_k \le 1.5\text{ s}$, $w_{\text{eff}}(k) \equiv w_0$ identically, preventing slightly older long jobs from inverting fresh short bursts. Once $\text{wait}_k > 1.5\text{ s}$, $w_{\text{eff}}$ grows linearly to guarantee bounded wait. Crucially, $w_{\text{eff}}$ is used \emph{only} for queue ordering and pooled cold-boot demand $B_{\text{pool}}$; downstream domain pricing and \code{active\_weight} always use unaged $w_0$ so an aged long job never inflates domain congestion tolls.
+
+\section{Convex Stretch, Queueing Justification, and Pigouvian Externality}
+
+Let domain $d$ have logical core capacity $C_d$, active estimated core load $L_d$, utilization $\rho_d = L_d / C_d$, and aggregate active urgency weight $W_d = \sum_{j \in d} w_0(j)$. When invocation $i$ runs on domain $d$, it experiences a dimensionless self-stretch $\sigma_d(\rho_d)$ and inflicts marginal slowdown $\phi_d(\rho_d) = \frac{1}{C_d} \frac{\mathrm{d}\sigma_d}{\mathrm{d}\rho_d}$ per millisecond of occupancy on every active co-runner:
+\begin{align}
+\sigma_d(\rho) &= 0.12\,\rho + 0.88\,\rho^4, \\
+\phi_d(\rho) &= \frac{0.12 + 3.52\,\rho^3}{C_d}, \\
+p_d &= W_d \cdot \phi_d(\rho_d).
+\end{align}
+
+\paragraph{Why $0.12\,\rho + 0.88\,\rho^4$?}
+An exact $M/G/1$ stretch formula ($\propto \frac{\rho}{1-\rho}$) has two fatal defects on a real FaaS worker: (i)~it overstates contention at moderate $\rho \in [0.3, 0.7]$ on multi-core domains ($C_d = 6\text{--}16$ threads), and (ii)~it blows up to $+\infty$ at $\rho = 1$, breaking under deliberate oversubscription (e.g., $36$ permits on $24$ threads where $\rho > 1$ occurs during bursts). Following the classic Bureau of Public Roads (BPR) latency function $t(\rho) = t_0(1 + a\rho^4)$ from transportation congestion pricing, $\sigma_d(\rho)$ is $C^\infty$, strictly convex, matches multi-server $M/G/k$ (Erlang-C) stretch across $\rho \in [0.15, 0.85]$, uses $0.12\,\rho$ to eliminate any zero-price dead zone at light load (breaking ties toward idle domains), and stays finite with a smooth derivative $\phi_d(\rho)$ for $\rho > 1$.
+
+\paragraph{Optional per-function sensitivity ($\kappa_f$).}
+Different functions experience different microarchitectural interference at the same $\rho_d$ (e.g., LLC-heavy \code{graph-bfs} stretches $\sim 2\times$ more than L1-resident \code{gzip}/\code{pyaes}). Under opt-in \code{online\_sensitivity = true} (default \code{false}, $\kappa_f \equiv 1$), each function learns a scalar $\kappa_f \in [0.25, 2.50]$ online from warm executions at $\rho_d \ge 0.45$, giving $\sigma_{f,d}(\rho_d) = \kappa_f \sigma_d(\rho_d)$ and $W_d = \sum_{j \in d} w_0(j)\kappa_j$. On \code{hzga-mmpp-5-7}, online $\kappa_f$ converges to $\approx 0.83$ for \code{graph-bfs} and $\approx 0.53$ for \code{gzip}/\code{pyaes} with zero offline profiling, confirming that uniform $\kappa = 1$ is conservative and never under-prices contention.
+
+\section{Unified Invocation Price and Heterogeneous Domain Speed}
+
+Let domain $d$ have relative execution slowdown $\alpha_d = (f_{\max} / f_d)^\gamma \ge 1.0$ relative to the fastest domain on the host (on homogeneous CPUs, $\alpha_d \equiv 1.0$ identically). Running a \emph{warm} invocation $i$ on domain $d$ stretches nominal duration $s_i$ to $\alpha_d s_i$, giving three additive welfare cost components:
+\begin{align}
+P_i^{\text{warm}}(d) &= \underbrace{w_0 \bigl[(\alpha_d - 1) + \alpha_d \kappa_f \sigma_d(\rho_d)\bigr] s_i}_{\text{private\_cost}}
+        + \underbrace{p_d \cdot (\alpha_d s_i)}_{\text{externality\_cost}} \nonumber \\
+       &\quad + \underbrace{\text{state\_cost}_i^{\text{warm}}(d)}_{\text{0 local,\; } w_0 C_{\text{mig}} \text{ remote}},
+\end{align}
+where $C_{\text{mig}} = 2.5\text{ ms}$ prices cross-domain cache migration when a warm container already exists on $d' \neq d$. When $\alpha_d > 1$ (slower E-cores), $(\alpha_d - 1) w_0 s_i$ scales with urgency $w_0$ (keeping short \code{hello} on P-cores), whereas $p_d (\alpha_d s_i)$ penalizes long CPU hogs occupying loaded P-cores. Across P/E experiments ($3.2\text{ GHz}$ vs.\ $1.6\text{ GHz}$), measured runtime scaling was $\approx 1.40\text{--}1.50\times$ rather than $2.0\times$, motivating $\gamma = 0.5$ ($\alpha_E = \sqrt{2} \approx 1.414$).
+
+\section{Optimal-Control View of Cold Starts (Tobin's \texorpdfstring{$q$}{q})}
+
+Why not simply price cold starts with the same single-request flow formula as warm invocations? Because a cold start is \emph{not} a consumable flow expense --- booting a container invests in a durable \textbf{capital stock} (a warm container replica) that serves many future invocations.
+
+\subsection{Why Flow Pricing Fails for Cold Starts}
+Suppose a $52\text{ ms}$ \code{graph-bfs} or $2\text{ ms}$ \code{hello} arrives when no warm container is idle, and booting a container takes $T_{\text{boot}} \approx 190\text{--}300\text{ ms}$ (initialized from \code{Chars::CpuColdTime}).
+\begin{itemize}
+  \item \textbf{Naive flow pricing} charges the full boot duration $w_0 T_{\text{boot}}$ against one request's benefit $B_i = w_0 s_i$. Because $T_{\text{boot}} \gg s_i$, $w_0 T_{\text{boot}} \gg w_0 s_i$ and \emph{no cold start ever admits}.
+  \item \textbf{Naive zero-cost admission} boots a fresh container for every arrival during a burst, saturating the Docker daemon ($B_{\text{host}}$ concurrent boots) and causing a container storm where every boot stretches to $1\text{--}3\text{ s}$.
+\end{itemize}
+
+\subsection{Capital-Stock Dynamics and Tobin's \texorpdfstring{$q$}{q} Rule}
+Model each function $f$ as a controlled queueing system with three state variables:
+\begin{itemize}
+  \item $K_f(t)$: number of warm containers (\emph{capital stock}) currently alive for $f$;
+  \item $m_f(t)$: number of \emph{in-flight cold boots} (\emph{investment pipeline}) currently initializing for $f$, each requiring delivery lag $C_{\text{boot}}(d)$;
+  \item $Q_f(t)$: backlog of waiting invocations for $f$ in \code{pricing\_queue}.
+\end{itemize}
+Launching a cold boot at rate $u_f(t)$ incurs a convex \emph{installation adjustment cost} (both local domain CPU stretch and host-wide Docker serialization across $B_{\text{host}}(t) = \sum_g m_g(t)$ concurrent boots) and adds $+1$ to $K_f$ after lag $C_{\text{boot}}$:
+\begin{equation}
+C_{\text{boot}}(d) = T_{\text{boot}} \cdot (1 + 0.10\,\sigma_d(\rho_d)) \cdot (1 + 0.25\,B_{\text{host}}).
+\end{equation}
+In continuous-time optimal control (Pontryagin's maximum principle / Tobin's $q$ theory of investment), let $q_f(t)$ be the \emph{co-state} (shadow value of one additional warm container in $K_f$). The Hamiltonian is maximized by admitting a new cold boot on domain $d^*$ iff the shadow value of capital clears its marginal installation cost:
+\begin{equation}
+q_f(t) \;\ge\; \text{MC}_{\text{install}}(f, d^*).
+\end{equation}
+
+\subsection{Mapping Optimal Control to \texorpdfstring{$B_{\text{pool}}$}{B\_pool} and \texorpdfstring{$P_{\text{cold}}(f, d)$}{P\_cold(f, d)}}
+Because future arrival rates are unknown, \code{posted\_price} evaluates both sides of Tobin's $q$ inequality online from live queue and domain state:
+
+\paragraph{1. Shadow value of a replica ($q_f \approx B_{\text{pool}}$):}
+Every invocation currently waiting in $Q_f$ stands to gain its weighted service value once a warm replica becomes available. Pooling across $Q_f$ and discounting by $1/(1 + m_f)$ for pipeline boots already in flight gives the real-time shadow value:
+\begin{equation}
+B_{\text{pool}}(f) = \frac{1}{1 + m_f} \sum_{k \in Q_f} w_{\text{eff}}(k)\, s_i.
+\end{equation}
+When $m_f = 0$, a burst of $N$ waiting arrivals pools $N\times$ benefit; as soon as one boot starts ($m_f = 1$), the remaining queue's marginal shadow value halves, naturally throttling duplicate concurrent boots without hard-coded per-function limits.
+
+\paragraph{2. Full cold posted price $P_{\text{cold}}(f, d)$ (uses both $s_i$ and $T_{\text{boot}}$):}
+A cold invocation both \emph{boots} a container (duration $C_{\text{boot}}(d)$, derived from $T_{\text{boot}}$) and \emph{executes} its warm payload (duration $s_i$) on domain $d$. Expanding every term in \code{rank\_domains\_internal}:
+\begin{align}
+P_{\text{cold}}(f, d) &=
+  \underbrace{w_0 \bigl[(\alpha_d - 1) + \alpha_d \kappa_f \sigma_d\bigr] s_i + p_d (\alpha_d s_i)}_{\text{warm execution phase (uses } s_i\text{)}} \nonumber \\
+ &\quad + \underbrace{w_0 \bigl(C_{\text{boot}}(d) - \Gamma_{\text{create}}\bigr)^+}_{\text{excess boot stretch (uses } T_{\text{boot}}\text{)}}
+  + \underbrace{\mathbf{1}_{K_f \ge 1}\, p_d (\alpha_d C_{\text{boot}}(d))}_{\text{scale-out boot externality (uses } T_{\text{boot}}\text{)}}.
+\end{align}
+Here $\Gamma_{\text{create}}$ is the \textbf{capital-creation credit} (representing the baseline asset value of a reusable container):
+\begin{itemize}
+  \item \textbf{First replica ($K_f = 0$):} $\Gamma_{\text{create}} = C_{\text{boot}}(d)$ and the boot-externality indicator $\mathbf{1}_{K_f \ge 1} = 0$. The first container for a cold function is never blocked by boot-time charges.
+  \item \textbf{Scale-out replicas ($K_f \ge 1$):} $\Gamma_{\text{create}} = T_{\text{boot}}$ (only isolated, uncongested boot time is credited). Scale-out must pay for \emph{both} the excess boot stretch $w_0(C_{\text{boot}}(d) - T_{\text{boot}})$ caused by domain/Docker contention \emph{and} the co-runner externality $p_d \alpha_d C_{\text{boot}}(d)$ imposed during container initialization.
+\end{itemize}
+
+\paragraph{3. Admission rule:}
+A cold start is admitted onto $d^* = \arg\min_d P_{\text{cold}}(f, d)$ iff
+\begin{equation}
+P_{\text{cold}}(f, d^*) - w_0(\alpha_{d^*} - 1)\,s_i \;\le\; B_{\text{pool}}(f)
+\qquad \text{(or the host is completely idle)}.
+\end{equation}
+Subtracting $w_0(\alpha_{d^*} - 1)s_i$ strips out the static P/E clock differential so a cold start placed onto an idle E-core is not falsely rejected (on homogeneous CPUs, $\alpha_{d^*} = 1$ and this term is zero). If the inequality fails, $Q_f$ stays queued \emph{without blocking} ready warm-idle functions ahead of or behind it, until either an existing replica finishes or $Q_f$ grows/ages enough for $B_{\text{pool}}(f)$ to clear $P_{\text{cold}}(f, d^*)$.
+
+\begin{table}[h]
+\centering\footnotesize
+\renewcommand{\arraystretch}{1.12}
+\begin{tabularx}{\linewidth}{@{} l l X @{}}
+\toprule
+\textbf{Control Term} & \textbf{Code Symbol} & \textbf{Physical Meaning} \\
+\midrule
+Capital stock $K_f$ & \code{existing\_replicas} & Warm containers alive for $f$ \\
+Pipeline boots $m_f$ & \code{inflight\_cold\_boots[f]} & Concurrent boots for $f$ (time-to-build lag) \\
+Host boot load $B_{\text{host}}$ & \code{active\_host\_boots} & Docker daemon contention across all functions \\
+Shadow value $q_f$ & \code{pooled\_cold\_benefit} & Demand-pooled $B_{\text{pool}}(f)$ in \code{pricing\_queue} \\
+Capital credit $\Gamma_{\text{create}}$ & \code{gamma\_create\_ms} & $C_{\text{boot}}$ ($K_f{=}0$) or $T_{\text{boot}}$ ($K_f{\ge}1$) \\
+Install cost $\text{MC}_{\text{install}}$ & \code{total\_price} ($P_{\text{cold}}$) & Exec cost ($s_i$) + excess boot stretch + boot ext. \\
+\bottomrule
+\end{tabularx}
+\caption{Exact correspondence between Tobin's $q$ optimal-control model and \code{congestion\_pricing.rs}.}
+\end{table}
+
+% ============================================================================
+\chapter{Architecture and Request Lifecycle}
+% ============================================================================
+
+Before diving into code chunks, Figure~\ref{fig:arch} traces the lifecycle of every CPU invocation from arrival to completion. Notice the strict separation between \emph{early queueing} (inside \code{pricing\_queue}), \emph{late-binding domain shopping} (only when a core permit is actually free), and \emph{RAII symmetry guards}.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  node distance=0.55cm and 0.78cm,
+  box/.style={draw, rectangle, rounded corners=2pt, minimum height=0.68cm, text width=2.20cm, align=center, font=\footnotesize},
+  narrow/.style={draw, rectangle, rounded corners=2pt, minimum height=0.58cm, text width=6.0cm, align=center, font=\footnotesize},
+  arr/.style={-{Stealth[length=2mm]}, line width=0.55pt}
+]
+  \node[box] (arr) {Arrival\\ \code{enqueue\_item}};
+  \node[box, right=of arr] (q) {\code{pricing\_queue}\\ $w_{\text{eff}}$ + non-HOL};
+  \node[box, right=of q] (shop) {Stage C Shopper\\ \code{rank\_for\_item}};
+  \node[box, below=of shop] (acq) {\code{acquire\_cores}\\ spill $[d_{(1)} \dots d_{(D)}]$};
+  \node[box, left=of acq] (guards) {\code{begin\_dispatch}\\ RAII guards};
+  \node[box, left=of guards] (ctr) {Container / Kernel\\ Docker, EEVDF, \code{scx}};
+  \node[narrow, below=0.55cm of guards] (fb) {Completion Feedback: \code{complete\_now}, \code{on\_util\_sample} ($\hat{u}_f$), \code{record\_execution\_observation} ($s_i, T_{\text{boot}}$)};
+
+  \draw[arr] (arr) -- (q);
+  \draw[arr] (q) -- node[above,font=\tiny,align=center]{permit\\[-2pt]free} (shop);
+  \draw[arr] (shop) -- (acq);
+  \draw[arr] (acq) -- node[above,font=\tiny]{$d_{\text{act}}$} (guards);
+  \draw[arr] (guards) -- (ctr);
+  \draw[arr] (ctr.south) |- (fb.west);
+  % Route wakeup arrow cleanly through the gap between Container and begin_dispatch
+  \draw[arr] ([xshift=-1.60cm]fb.north) |- ([yshift=-0.22cm]q.south) -- (q.south);
+  \draw[arr] (fb.east) -| node[right,pos=0.72,font=\tiny,align=left]{Stage A\\[-1pt]update} ([xshift=0.25cm]shop.east) -- (shop.east);
+\end{tikzpicture}
+\caption{Late-binding \code{PostedPrice} control loop across user-space queueing, core acquisition, and execution feedback.}
+\label{fig:arch}
+\end{figure}
+
+\section{Configuration Schema (\code{PostedPriceConfig})}
+
+All algorithmic switches and empirical safety knobs live in \code{PostedPriceConfig} inside \code{worker\_config.rs}. Keeping backward compatibility aliases (\code{congestion\_pricing}, \code{l0/l1/l2}) lets existing benchmark configs run unmodified, while clean defaults keep new features (\code{pooled\_cold\_admission}, \code{eevdf\_nice\_hints}) safely gated when omitted.
+
+\chunk{PostedPriceConfig}{Rust}{config_struct.rs}
+
+Table~\ref{tab:knobs} summarizes the active defaults established across our experiments.
+
+\begin{table}[h]
+\centering
+\scriptsize
+\begin{tabularx}{\textwidth}{@{}llX@{}}
+\toprule
+\textbf{Field} & \textbf{Default} & \textbf{Role} \\
+\midrule
+\code{welfare\_beta} & \code{0.5} & Power $\beta$ in urgency weight $w_0 = s_i^{-\beta}$ \\
+\code{load\_estimator} & \code{"unit"} / \code{"util\_weighted"} & Stage A estimator (\code{L0}, \code{L1}, or \code{L2}) \\
+\code{aging\_grace\_sec} / \code{alpha} & \code{1.5 s} / \code{1.0 /s} & Starvation deadband before linear aging \\
+\code{c\_mig\_ms} & \code{2.5 ms} & Cross-domain warm cache migration cost \\
+\code{pooled\_cold\_admission} & \code{false} (A/B \code{true}) & Pooled demand cold-boot admission + host stretch \\
+\code{eevdf\_nice\_hints} & \code{false} & Set cgroup v2 \code{cpu.weight} and thread \code{nice} on EEVDF \\
+\code{heterogeneous\_speed\_aware} & \code{true} ($\gamma=0.5$) & Sysfs clock ratio $\alpha_d = (f_{\max}/f_d)^\gamma$ \\
+\bottomrule
+\end{tabularx}
+\caption{Core \code{PostedPriceConfig} knobs and defaults.}
+\label{tab:knobs}
+\end{table}
+
+% ============================================================================
+\chapter{Stage A: Domain Load and Footprint Estimators}
+% ============================================================================
+
+To keep the pricing formula completely decoupled from how CPU load is measured, Stage A sits behind a narrow-waist trait \code{DomainLoadEstimator}. Every dispatch returns an exact \code{f64} \code{footprint\_used} that is stored in an RAII guard and subtracted identically upon completion --- eliminating floating-point drift across $10^4+$ overlapping invocations.
+
+\chunk{Stage A Narrow-Waist Trait}{Rust}{stage_a_trait.rs}
+
+\section{L0 Baseline: \code{UnitFootprintEstimator}}
+
+\code{UnitFootprintEstimator} (\code{L0}) treats every active invocation and every active cold boot identically as $1.0$ core-equivalent unit:
+\[
+\rho_d = \frac{\text{in\_flight}_d + \text{active\_boots}_d}{C_d}.
+\]
+Its key structural safeguard is exact zeroing when \code{in\_flight\_count == 0}, preventing sub-ulp weight drift.
+
+\chunk{L0 Unit Footprint Estimator}{Rust}{stage_a_l0.rs}
+
+\section{L1 Estimator: \code{UtilWeightedEstimator} (Primary Production Model)}
+
+Under \code{L1}, each function $f$ learns an EWMA core utilization $\hat{u}_f \in [0.05, C_{\max}]$. Notice two subtle invariants verified in production:
+\begin{enumerate}
+  \item \textbf{The $\max(1.0, \hat{u}_f)$ floor:} A single-threaded function like \code{hello} consumes $\approx 0.37$ cores (\code{cpu\_util = 37\%}), yet still occupies a whole logical concurrency slot against sibling arrivals. Allowing $\hat{u}_f < 1.0$ caused over-admission onto busy domains; flooring at $\max(1.0, \hat{u}_f)$ preserves single-core slot reservation while letting multi-threaded functions scale above $1.0$.
+  \item \textbf{Pre-cgroup boot deduction:} A cold invocation allocates its permit before its Docker container exists, so \code{on\_boot\_start\_with\_footprint} records \code{pending\_boot\_footprints} so \code{l1\_load\_cores} never double-counts the pending invocation's $\hat{u}_f$ alongside \code{u\_boot}.
+\end{enumerate}
+
+\chunk{L1 Footprint Accounting and Boot Separation}{Rust}{stage_a_l1_core.rs}
+
+Downward EWMA updates on $\hat{u}_f$ are gated by the \textbf{contention-shrinkage guard}: when a domain is contended ($\rho_d \ge 0.65$ or $\text{pelt\_util} \ge 0.65$), realized \code{cpu\_time/wall\_time} drops artificially due to CPU time-slicing. \code{on\_util\_sample} ignores shrinkage under contention while still allowing upward discovery if $\text{sample} > \hat{u}_f$.
+
+\chunk{L1 Contention-Shrinkage Guard}{Rust}{stage_a_l1_update.rs}
+
+\section{L2 Estimator: \code{PeltBiasObserverEstimator} and Why L1 Won}
+
+\code{PeltBiasObserverEstimator} (\code{L2}) wraps \code{L1} with a Luenberger observer predicting kernel PELT utilization ($\hat{p}_d$, $32\text{ ms}$ half-life) and integrating residual external load bias $\hat{b}_d$:
+\[
+\hat{p}_d \leftarrow \gamma \hat{p}_d + (1-\gamma)(\ell_{\text{cgrp}} + \hat{b}_d), \qquad
+e_d = C_d \cdot y_{\text{pelt}} - \hat{p}_d, \qquad
+\hat{b}_d \leftarrow \text{clamp}(\hat{b}_d + k_b e_d).
+\]
+Notice the guard in line~884: pre-cgroup Docker boots execute outside the domain cgroup, so negative errors ($e_d < 0$) during active boots must not pull $\hat{b}_d$ negative.
+
+\chunk{L2 PELT Bias Observer}{Rust}{stage_a_l2_observer.rs}
+
+\begin{designnote}{Why L1 Consistently Outperformed L2 (Empirical Lesson)}
+Both our ablation benchmarks and our standalone correlation study (\code{perf\_model\_study.py}) showed \code{L1} instantaneous $\rho_d$ beating \code{pelt\_util}:
+\begin{itemize}
+  \item On \code{graph-bfs} ($n=12{,}670$), dispatch-time \code{L1} \code{rho} achieved Spearman $r = +0.691 / +0.752$ (\code{exec}/\code{e2e}) and \code{all\_dom\_mean\_rho} $+0.717 / +0.794$, versus $+0.468 / +0.504$ for \code{pelt\_util} and $+0.584 / +0.641$ for \code{pelt\_runnable}.
+  \item PELT's $32\text{ ms}$ exponential window lags at MMPP burst onset (underestimating load) and lingers after bursts drain (ghost bias), whereas event-driven \code{L1} updates cleanly at $t=0$. Consequently, \code{L2} is retained as an option for hosts with \emph{external non-Il\'uvatar CPU noise}, while \code{util\_weighted} (\code{L1}) is preferred for FaaS workers.
+\end{itemize}
+\end{designnote}
+
+% ============================================================================
+\chapter{Stages B \& C: Unit Pricer, Shopper, and Non-HOL Queueing}
+% ============================================================================
+
+\section{Stage B: Pure Narrow-Waist Unit Pricer}
+
+\code{domain\_cpu\_price} is completely pure: zero locks, zero maps, zero Il\'uvatar state --- just $\sigma_d(\rho)$ and $p_d = W_d \phi(\rho)$ sanitized against non-finite inputs.
+
+\chunk{Stage B Pure Unit Pricer}{Rust}{stage_b_unit_pricer.rs}
+
+\section{Stage C: Heterogeneous Speed Detection and Invocation Pricing}
+
+When \code{heterogeneous\_speed\_aware} is active (default \code{true}), \code{detect\_domain\_slowdown\_factors} reads sysfs \code{scaling\_max\_freq} across each domain's CPU cores at initialization. If all domains match within $2\%$, slowdowns collapse to $[1.0; D]$ with zero runtime effect; otherwise $\alpha_d = (f_{\max}/f_d)^\gamma$ with $\gamma = 0.5$. \code{invocation\_price\_with\_speed} then combines private stretch, co-runner externality, and state cost into one \code{InvocationDomainPrice}.
+
+\chunk{Sysfs Domain Speed Detection}{Rust}{stage_c_speed_detect.rs}
+
+\chunk{Unified Invocation Price \texorpdfstring{$P_i(d)$}{P\_i(d)}}{Rust}{stage_c_inv_price.rs}
+
+\section{Express Lane vs.\ Full Dispatch Ranking}
+
+Invocations shorter than $2\text{ ms}$ (\code{hello}) with an idle warm/prewarm container skip full telemetry snapshot allocation via \code{rank\_domains\_express\_with\_warm}. Domains with open capacity slots (\code{in\_flight < C\_d}) come first; on homogeneous hosts warm local domains with $\rho_d < 1.0$ precede colder ones, while on heterogeneous P/E hosts domains sort by $(\alpha_d - 1) + \alpha_d \sigma_d(\rho_d)$. Notice \emph{all} $D$ domains stay in the returned slice so \code{acquire\_cores} can spill smoothly across domains under oversubscription.
+
+\chunk{Express-Lane Ranking}{Rust}{stage_c_express.rs}
+
+All remaining warm and cold invocations invoke \code{rank\_domains\_inner}. Notice three crucial invariants in this core function:
+\begin{enumerate}
+  \item \textbf{Lock discipline:} The estimator read lock is held strictly for lines 2253--2266 and dropped before sorting or core acquisition.
+  \item \textbf{Pooled scale-out cold-boot pricing:} For scale-out boots (\code{existing\_replicas > 0}), \code{gamma\_create\_ms} only credits isolated $T_{\text{boot}}$, leaving congestion stretch plus \code{boot\_externality\_cost = unit.p\_d * c\_boot\_ms * alpha\_d}.
+  \item \textbf{Heterogeneous cold admission:} When checking \code{cold\_admitted}, static clock offset \code{best\_speed\_diff} ($w_0(\alpha_{d^*}-1)s_i$) is subtracted so slow E-cores remain eligible for scale-out once P-cores saturate.
+\end{enumerate}
+
+\chunk{Full Domain Ranking and Cold-Boot Admission}{Rust}{stage_c_rank_domains.rs}
+
+\section{Queue Ordering, 1.5 s Deadband Aging, and Non-HOL Cold Deferral}
+
+Queued invocations live in per-FQDN FIFO deques inside \code{PricingQueueState}. Priority uses \code{effective\_queue\_priority} with an empirically tuned $1.5\text{ s}$ deadband: within the first $1.5\text{ s}$ of queueing, $w_{\text{eff}} = w_0$ identically (preserving pure $s_i^{-\beta}$ differentiation across bursts); beyond $1.5\text{ s}$, priority grows linearly to eliminate tail starvation. When a function is cold, \code{pooled\_cold\_benefit\_for\_entries} sums $w_{\text{eff}}(k) s_i$ across all queued waiters of $f$ and divides by $(1 + m_f)$ active cold boots.
+
+\chunk{Pooled Cold-Boot Benefit}{Rust}{queue_pooled.rs}
+
+\chunk{Queue Priority Deadband and Container Snapshot}{Rust}{queue_aging_snap.rs}
+
+Finally, \code{select\_dispatchable\_fqdn} and \code{pop\_dispatchable} sort FQDNs by descending $w_{\text{eff}}$ (strictly breaking ties by FIFO arrival timestamp and sequence number), \emph{skipping} any cold-deferred FQDN whose $P_{\text{cold}} > B_{\text{pool}}$ so waiting cold boots never head-of-line block \code{WarmIdle} invocations behind them.
+
+\chunk{Non-HOL Queue Selection and Pop}{Rust}{queue_nonhol_pop.rs}
+
+% ============================================================================
+\chapter{Concurrency Control, RAII Symmetry, and Race Fixes}
+% ============================================================================
+
+\section{Exact Attribution Symmetry via RAII Guards}
+
+Asynchronous Tokio workers can succeed, error out, hit memory exhaustion, or cancel during cold container startup. Updating \code{on\_dispatch}, \code{on\_boot\_start}, or pending warm claims with manual unlock calls would inevitably leak load accounting under error retries. Instead, \code{begin\_dispatch} constructs three RAII guards whose \code{Drop} implementations guarantee 1:1 symmetry:
+\begin{itemize}
+  \item \code{PostedPriceDispatchGuard}: subtracts the exact \code{footprint\_used} on \code{actual\_domain}.
+  \item \code{PostedPriceBootGuard}: pairs \code{on\_boot\_start\_with\_footprint} with \code{on\_boot\_end\_with\_footprint}.
+  \item \code{PostedPriceWarmClaimGuard}: holds \code{pending\_warm\_claims[fqdn]} from \code{begin\_dispatch} until \code{acquire\_container\_for\_domain} resolves synchronously (\code{Now}) or falls through to a cold boot (\code{Future}).
+\end{itemize}
+
+\begin{designnote}{Fixing the Warm-Claim Async TOCTOU Race}
+Before \code{PostedPriceWarmClaimGuard}, when 8 invocations for the same FQDN popped before any container finished removal from the idle pool, \code{container\_snapshot} saw the single idle container as available for all 8 dispatches --- masking $\sim 75\%$ of impending cold boots (\code{likely\_cold = false}, $m_f = 0$). Tracking \code{pending\_warm\_claims} raised cold-start visibility to $88\text{--}91\%$ and halved duplicate cold boots.
+\end{designnote}
+
+\chunk{RAII Symmetry and Warm-Claim Guard}{Rust}{raii_guards.rs}
+
+\section{Late-Binding Dispatch Loop (\code{cpu\_q\_invoke.rs})}
+
+Notice how \code{monitor\_queue} avoids the classic stale-domain lock trap: it checks \code{has\_free\_capacity(1)}, pops a dispatchable item, ranks candidate domains under a read lock, drops the lock, calls \code{acquire\_cores(\&ranked\_domains)}, and attributes \code{actual\_domain} immediately upon permit acquisition. If a race stole the last slot during the await, \code{requeue\_front} restores the item at the head of its FQDN deque with its original enqueue timestamp intact.
+
+\chunk{Late-Binding Dispatch Loop}{Rust}{invoke_monitor.rs}
+
+Inside \code{invoke}, the async container acquisition result cleanly settles \code{warm\_claim\_guard} and \code{boot\_guard}, triggers \code{signal.notify\_one()} when a warm hit cancels a speculative boot, and forwards \code{(s\_i\_ms, w\_0)} plus optional EEVDF priority hints to \code{CPUResourceMananger}.
+
+\chunk{Guard Settlement and Domain Assignment}{Rust}{invoke_feedback.rs}
+
+Post-execution, \code{invoke} returns the container lock \emph{before} releasing the core permit (line~727--729) so the next woken invocation immediately finds the returned warm container, while feeding realized CPU utilization (\code{on\_util\_sample}) and normalized warm/cold runtime (\code{record\_execution\_observation}) back into Stage~A.
+
+\chunk{Post-Execution Feedback and Clean Release Order}{Rust}{invoke_postexec.rs}
+
+\section{Eliminating the Docker Host-Port Allocation Race}
+
+Under bursty concurrent cold boots (\code{concurrent\_creation = 4}), Docker invocations previously failed intermittently with \code{port is already allocated} because two tasks sampled ephemeral ports via \code{free\_local\_port()} before acquiring \code{creation\_sem} and registering bindings in the Docker daemon. Acquiring \code{creation\_sem} \emph{before} port selection, tracking active leases in \code{reserved\_ports}, and retrying collisions up to $3\times$ eliminated all container startup failures ($0$ errors across $250\text{k}+$ invocations).
+
+\chunk{Serialized Docker Host-Port Reservation}{Rust}{docker_port_fix.rs}
+
+% ============================================================================
+\chapter{Core Permits and Kernel Enforcement (EEVDF vs.\ sched\_ext)}
+% ============================================================================
+
+\section{Oversubscribed Core Permits (\code{cpu.rs})}
+
+When worker concurrency \code{self.cores} exceeds the sum of per-domain physical/logical threads ($36 > 24$ in oversubscription experiments), \code{try\_assign\_domain\_from\_ranked} first tries strict capacity-respecting placement (\code{try\_acquire\_cores}) and only falls back to \code{acquire\_cores\_overcommit} when configured permits exceed total domain cores.
+
+\chunk{Domain Selection with Overcommit Fallback}{Rust}{cpu_overcommit.rs}
+
+\section{Stock EEVDF Priority Hints (\code{cpu.weight} and \code{nice})}
+
+When running on Linux's default EEVDF scheduler (\code{fineloadbalancing = None}) with \code{eevdf\_nice\_hints = true}, setting thread \code{nice} values alone does \emph{not} prioritize across Docker containers because \code{CONFIG\_FAIR\_GROUP\_SCHED} puts each container in its own cgroup under \code{system.slice}. \code{set\_cgroup\_eevdf\_priority} writes \emph{both} cgroup v2 \code{cpu.weight} (from $932$ for \code{hello} down to $11$ for \code{pyaes}) and per-thread \code{setpriority}. Crucially, our experiments showed this improves \code{503.graph-bfs} p99 ($-23.2\%$) when paired with \code{posted\_price}, whereas under \code{fcfs} it worsens tail latency ($2{,}646 \to 3{,}267\text{ ms}$) due to permit head-of-line blocking.
+
+\chunk{EEVDF Cgroup Weight and Thread Nice Hints}{Rust}{cpu_eevdf_nice.rs}
+
+\section{\code{sched\_ext} BPF Data Path (\code{iluvatar\_finesched})}
+
+When the custom \code{finesched} BPF scheduler is loaded, container threads move into \code{SCHED\_EXT} and receive per-invocation domain IDs, wallclock estimates, and domain timeslices. Two subtle BPF mechanisms determine performance under concurrency:
+\begin{enumerate}
+  \item \textbf{SMT-aware idle-core dispatch and IPI control:} \code{pick\_idle\_cpu\_in\_domain} checks whether \code{prev\_cpu}'s entire physical core is idle via \code{scx\_bpf\_get\_idle\_smtmask}, else picks any idle physical core (\code{SCX\_PICK\_IDLE\_CORE}), falling back to idle SMT siblings. Equally important, \code{kick\_cpus} wakes \emph{one} idle CPU rather than looping an IPI across every core in the domain. When the domain DSQ is empty, \code{finesched\_select\_cpu} inserts directly into \code{SCX\_DSQ\_LOCAL}, bypassing central DSQ contention.
+  \item \textbf{Timeslice preservation and symmetric work-stealing:} \code{container\_enqueue\_vtime} respects the domain's configured \code{timeslice} (up to $20\text{ ms}$, preventing premature $2\text{ ms}$ Python preemptions and cutting migrations by $25\%$), while \code{finesched\_dispatch} draws from the domain DSQ before attempting neighbor stealing. Notice in chunk~\code{finesched\_dispatch} that \code{worksteal\_from\_neighbors\_domain\_queue} is currently symmetric: under heterogeneous P/E domains, idle E-cores can still steal queued P-core tasks until made speed-asymmetric.
+\end{enumerate}
+
+\chunk{SMT-Aware Idle Core Selection and Single-CPU Kick}{C}{bpf_pick_idle.c}
+
+\chunk{Direct-Local Fast Path in finesched\_select\_cpu}{C}{bpf_select_cpu.c}
+
+\chunk{Container EEVDF Virtual-Deadline Enqueueing}{C}{bpf_enqueue_vtime.c}
+
+\chunk{Domain Dispatch and Symmetric Work-Stealing}{C}{bpf_dispatch_steal.c}
+
+% ============================================================================
+\chapter{Empirical Ablation Summary}
+% ============================================================================
+
+To tie each code mechanism back to measured behavior, Table~\ref{tab:ablation} consolidates verified runs on the 12-core / 24-thread Zen~4/4c host ($45\text{ W}$ TDP cap) across the medium-load trace (\code{hzga-mmpp-5-6}, $22{,}556$ reqs) and bursty overload trace (\code{hzga-mmpp-5-7}, $26{,}553$ reqs). All runs achieved $0$ failures. Slowdown is normalized to per-function $p_{01}$ warm latency.
+
+\begin{table}[h]
+\centering
+\scriptsize
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+\textbf{Trace / System (Permits)} & \textbf{Warm E2E} & \textbf{Colds} & \textbf{SD mean / p99} & \textbf{Steady E2E} & \textbf{\code{hello} St.\ p99} \\
+\midrule
+\multicolumn{6}{@{}l}{\textbf{hzga-mmpp-5-6 (24 permits, 2.0 GHz uniform)}} \\
+\code{fcfs + EEVDF} & 181.7 ms & 146 & 5.86$\times$ / 181.3$\times$ & 99.8 ms & 97.8 ms \\
+\code{PostedPrice L1 (pooled=false)} & 143.0 ms & 136 & 2.11$\times$ / --- & --- & --- \\
+\code{PostedPrice + scx D=4 (2ms)} & 123.7 ms & 108 & 1.88$\times$ / 6.02$\times$ & --- & --- \\
+\code{PostedPrice + scx D=4 (20ms)} & 113.3 ms & 105 & 1.79$\times$ / 5.74$\times$ & 108.0 ms & 45.4 ms \\
+\code{PostedPrice + scx D=2+SMT} & 117.6 ms & 96 & 1.86$\times$ / 7.07$\times$ & 108.0 ms & 45.8 ms \\
+\code{PostedPrice + EEVDF (D=1)} & \textbf{100.2 ms} & \textbf{91} & \textbf{1.60$\times$ / 5.47$\times$} & \textbf{96.0 ms} & 48.8 ms \\
+\midrule
+\multicolumn{6}{@{}l}{\textbf{hzga-mmpp-5-6 (36 permits, 1.5$\times$ oversubscription, 2.0 GHz uniform)}} \\
+\code{fcfs + EEVDF} & 206.2 ms & 162 & 7.25$\times$ / 214.8$\times$ & 95.8 ms & 46.1 ms \\
+\code{PostedPrice + EEVDF (D=1)} & 99.4 ms & \textbf{90} & 1.62$\times$ / 5.47$\times$ & 96.0 ms & 52.1 ms \\
+\code{PostedPrice + EEVDF + nice} & \textbf{99.0 ms} & 92 & \textbf{1.59$\times$ / 5.20$\times$} & \textbf{95.6 ms} & 48.7 ms \\
+\code{PostedPrice + scx D=2+SMT} & 113.6 ms & 97 & 1.82$\times$ / 5.96$\times$ & 107.4 ms & 46.8 ms \\
+\midrule
+\multicolumn{6}{@{}l}{\textbf{hzga-mmpp-5-7 (36 permits, 1.5$\times$ oversubscription, 2.0 GHz uniform)}} \\
+\code{fcfs + EEVDF} & 1010.8 ms & 196 & 46.0$\times$ / 538.0$\times$ & 442.8 ms & 2646.0 ms \\
+\code{fcfs + EEVDF + nice} & 1046.1 ms & 191 & 47.9$\times$ / 604.2$\times$ & 364.2 ms & 3266.7 ms \\
+\code{PostedPrice + EEVDF (D=1)} & 122.6 ms & 98 & 2.09$\times$ / 9.27$\times$ & 116.3 ms & 87.2 ms \\
+\code{PostedPrice + EEVDF + nice} & \textbf{121.0 ms} & \textbf{97} & \textbf{2.02$\times$} / 9.16$\times$ & \textbf{114.5 ms} & 88.9 ms \\
+\code{PostedPrice + scx D=1 (20ms)} & 134.0 ms & 95 & 2.15$\times$ / 8.21$\times$ & 123.6 ms & 58.4 ms \\
+\code{PostedPrice + scx D=2+SMT} & 131.2 ms & 99 & 2.09$\times$ / \textbf{7.64$\times$} & 121.4 ms & \textbf{50.2 ms} \\
+\midrule
+\multicolumn{6}{@{}l}{\textbf{hzga-mmpp-5-7 P/E Asymmetric Mode (36 permits, 3.2 GHz P / 1.6 GHz E)}} \\
+\code{fcfs + EEVDF} & 533.1 ms & 183 & 30.8$\times$ / 592.4$\times$ & 100.3 ms & 174.1 ms \\
+\code{PostedPrice + EEVDF (D=1)} & \textbf{101.7 ms} & \textbf{93} & 2.44$\times$ / 9.39$\times$ & \textbf{96.2 ms} & 61.6 ms \\
+\code{PostedPrice + scx D=2 ($\alpha=2.0$)} & 109.0 ms & 97 & \textbf{2.32$\times$ / 8.04$\times$} & 103.1 ms & \textbf{49.7 ms} \\
+\code{PostedPrice + scx D=2 ($\alpha=1.41$)} & 114.4 ms & 101 & 2.43$\times$ / 8.78$\times$ & 107.0 ms & \textbf{49.7 ms} \\
+\bottomrule
+\end{tabular}
+\caption{Consolidated ablation summary across traces, core permits, kernel backends, and P/E modes.}
+\label{tab:ablation}
+\end{table}
+
+\section{Synthesis of Architectural Takeaways}
+
+\begin{enumerate}
+  \item \textbf{Posted-price admission dominates kernel tuning:} Under bursty oversubscription (\code{5-7}, $36$ permits), \code{fcfs + EEVDF + nice/cpu.weight} still suffered $1{,}046\text{ ms}$ E2E and $3{,}267\text{ ms}$ steady \code{hello} p99, whereas \code{PostedPrice} dropped warm E2E by $8.4\times$ ($121\text{ ms}$) and mean slowdown by $23\times$ ($47.9\times \to 2.02\times$).
+  \item \textbf{Cold-start stock pooling and TOCTOU elimination are first-order:} Closing the async warm-claim race and pooling waiting demand cut cold boots from $136\text{--}196$ down to $90\text{--}101$ and eliminated warmup stalls ($1{,}133 \to 270\text{ ms}$ on \code{5-7}).
+  \item \textbf{Portable dual-backend abstraction:} Pairing \code{PostedPrice} with stock \code{EEVDF + nice} delivers lowest overall mean E2E and IPC via Linux's global work conservation and ITMT up-migration, while \code{PostedPrice + scx} (with $20\text{ ms}$ slices, L3-aligned \code{D=2}, and SMT-aware idle-core selection) yields the tightest tail isolation ($5.98\times$ steady p99 slowdown; $49.7\text{--}50.2\text{ ms}$ steady \code{hello} p99).
+  \item \textbf{Why static P/E domain pinning needs sustained saturation:} At $\sim 66\text{--}73\%$ average utilization, offloading \code{pyaes}/\code{gzip} onto $1.6\text{ GHz}$ E-cores prematurely strands P-cores during inter-burst gaps; multi-domain isolation pays back most cleanly under sustained P-core saturation ($85\text{--}100\%$) and asymmetric BPF work-stealing.
+\end{enumerate}
+
+\end{document}
