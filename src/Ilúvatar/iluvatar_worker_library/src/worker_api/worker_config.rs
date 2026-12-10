@@ -564,6 +564,9 @@ pub struct PostedPriceConfig {
     /// learned from low-contention warm executions (`rho <= 0.65`) to capture cache/IPC and P/E domain asymmetry
     /// without offline profiling or static frequency exponents (default false).
     pub online_domain_speed: Option<bool>,
+    /// On heterogeneous P/E hosts, steer heavy compute jobs (`pyaes`/`gzip`) onto fast P-cores via
+    /// host-throughput capacity-release pricing while routing express I/O-bound `hello` to wide E-cores (default false).
+    pub pe_compute_affinity: Option<bool>,
     /// Optional legacy calibration block retained for config compatibility.
     pub pricing_calibration: Option<CongestionPricingCalibration>,
 }

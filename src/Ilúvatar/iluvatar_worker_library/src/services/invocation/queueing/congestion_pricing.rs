@@ -154,6 +154,11 @@ pub trait DomainLoadEstimator: Send + Sync {
     fn domain_counts(&self, _domain: DomainId) -> (u32, u32) {
         (0, 0)
     }
+
+    /// Estimated single-core CPU-bound fraction `u_f in [0.0, 1.0]` for `fqdn` (`1.0` default).
+    fn cpu_bound_fraction(&self, _fqdn: &str) -> f64 {
+        1.0
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -599,6 +604,10 @@ impl DomainLoadEstimator for UtilWeightedEstimator {
             .get(domain)
             .map(|s| (s.in_flight_count, s.active_boot_count))
             .unwrap_or((0, 0))
+    }
+
+    fn cpu_bound_fraction(&self, fqdn: &str) -> f64 {
+        self.raw_u_hat(fqdn).clamp(0.0, 1.0)
     }
 }
 
@@ -1475,6 +1484,7 @@ pub struct PostedPriceCoordinator {
     eevdf_nice_hints: bool,
     online_sensitivity: bool,
     online_domain_speed: bool,
+    pe_compute_affinity: bool,
     cores_per_domain: u32,
     domain_assigned_cores: Vec<u32>,
     domain_slowdowns: Vec<f64>,
@@ -1648,6 +1658,7 @@ impl PostedPriceCoordinator {
         let eevdf_nice_hints = config.and_then(|c| c.eevdf_nice_hints).unwrap_or(false);
         let online_sensitivity = config.and_then(|c| c.online_sensitivity).unwrap_or(false);
         let online_domain_speed = config.and_then(|c| c.online_domain_speed).unwrap_or(false);
+        let pe_compute_affinity = config.and_then(|c| c.pe_compute_affinity).unwrap_or(false);
         let heterogeneous_speed_aware = config.and_then(|c| c.heterogeneous_speed_aware).unwrap_or(true);
         let speed_gamma = config
             .and_then(|c| c.speed_slowdown_exponent)
@@ -1701,6 +1712,7 @@ impl PostedPriceCoordinator {
             eevdf_nice_hints,
             online_sensitivity,
             online_domain_speed,
+            pe_compute_affinity,
             cores_per_domain,
             domain_assigned_cores,
             domain_slowdowns,
@@ -2265,7 +2277,7 @@ impl PostedPriceCoordinator {
             let warm_avail_b = *sb && *wb && eb.effective_rho < 1.0;
             let tie_a = (*da + n - rr) % n;
             let tie_b = (*db + n - rr) % n;
-            if heterogeneous {
+            if heterogeneous && !self.pe_compute_affinity {
                 let alpha_a = self.domain_slowdown(*da);
                 let alpha_b = self.domain_slowdown(*db);
                 let score_a = (alpha_a - 1.0)
@@ -2360,7 +2372,7 @@ impl PostedPriceCoordinator {
         let is_cold = !has_idle;
 
         // Brief read lock on `estimator` ONLY; never held across `acquire_cores`.
-        let (estimates, diags, pelt_vals, has_slots, total_activity) = {
+        let (estimates, diags, pelt_vals, has_slots, total_activity, u_f) = {
             let est_guard = self.estimator.read();
             let mut ests = Vec::with_capacity(n);
             let mut dgs = Vec::with_capacity(n);
@@ -2373,7 +2385,17 @@ impl PostedPriceCoordinator {
                 slots.push(est_guard.domain_counts(d).0 < self.domain_cores(d));
             }
             let activity = est_guard.total_active_activity();
-            (ests, dgs, pelts, slots, activity)
+            let u_frac = est_guard.cpu_bound_fraction(fqdn);
+            (ests, dgs, pelts, slots, activity, u_frac)
+        };
+
+        let p_bar_host = if self.pe_compute_affinity && n > 1 {
+            (0..n)
+                .map(|d| domain_cpu_price(estimates[d], self.domain_cores(d) as f64).p_d)
+                .sum::<f64>()
+                / (n as f64)
+        } else {
+            0.0
         };
 
         let active_host_boots = total_activity.1;
@@ -2432,6 +2454,13 @@ impl PostedPriceCoordinator {
             if boot_externality_cost > 0.0 {
                 cand.externality_cost += boot_externality_cost;
                 cand.total_price += boot_externality_cost;
+            }
+            if self.pe_compute_affinity && alpha_d > 1.01 && !is_cold {
+                // Zero-parameter host-capacity opportunity cost: extra core-ms `(alpha_d - 1) * u_f * s_i`
+                // consumed on a slower domain priced at the host's mean marginal congestion price `p_bar_host`.
+                let capacity_opp_cost = p_bar_host * (alpha_d - 1.0) * u_f * s_i;
+                cand.externality_cost += capacity_opp_cost;
+                cand.total_price += capacity_opp_cost;
             }
             if is_cold {
                 if let Some(b_pool) = pooled_benefit_override {
