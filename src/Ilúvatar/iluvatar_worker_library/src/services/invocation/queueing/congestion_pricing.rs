@@ -5,6 +5,9 @@
 //! - Stage B: Pure narrow-waist unit pricer [`domain_cpu_price`]
 //! - Stage C: Unified SMC shopper ([`invocation_price`] & [`PostedPriceCoordinator::rank_domains_for_dispatch`])
 
+use super::price_board::{
+    DEFAULT_PRICE_BOARD_REFRESH_MS, DomainPriceSlot, PriceBoardWriter, cpus_to_mask,
+};
 use super::{EnqueuedInvocation, InvokerCpuQueuePolicy};
 use crate::services::containers::containermanager::ContainerManager;
 use crate::services::containers::structs::ContainerState;
@@ -20,7 +23,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 pub type DomainId = usize;
 
@@ -1115,6 +1118,17 @@ const DEFAULT_SPEED_SLOWDOWN_EXPONENT: f64 = 0.5;
 /// Read per-domain average max CPU frequency (kHz) from sysfs and convert to damped relative
 /// slowdown factors `alpha_d = (f_max / f_d)^gamma >= 1.0`. Returns all `1.0`s if frequencies are
 /// unavailable or uniform within 2%.
+fn detect_domain_cpu_masks(
+    flb: &crate::services::resources::fineloadbalancing::FineLoadBalancingStruct,
+    num_domains: usize,
+) -> Vec<(u64, u64)> {
+    let groups = &flb.config.preallocated_groups.groups;
+    if groups.len() != num_domains {
+        return vec![(0, 0); num_domains.max(1)];
+    }
+    groups.iter().map(|g| cpus_to_mask(&g.cores)).collect()
+}
+
 fn detect_domain_slowdown_factors(
     flb: &crate::services::resources::fineloadbalancing::FineLoadBalancingStruct,
     num_domains: usize,
@@ -1506,7 +1520,9 @@ pub struct PostedPriceCoordinator {
     disable_pricing: bool,
     cores_per_domain: u32,
     domain_assigned_cores: Vec<u32>,
+    domain_cpu_masks: Vec<(u64, u64)>,
     domain_slowdowns: Vec<f64>,
+    price_board: Option<Arc<PriceBoardWriter>>,
     max_queue_len: usize,
     num_domains: usize,
     rr_counter: AtomicU64,
@@ -1709,7 +1725,31 @@ impl PostedPriceCoordinator {
             );
         }
 
-        Arc::new(Self {
+        let domain_cpu_masks = if let Some(flb) = fineloadbalancing.upgrade() {
+            detect_domain_cpu_masks(&flb, num_domains)
+        } else {
+            vec![(0, 0); num_domains]
+        };
+        let price_board = config
+            .and_then(|c| c.price_board_path.as_deref())
+            .filter(|p| !p.trim().is_empty())
+            .and_then(|path| match PriceBoardWriter::create(path) {
+                Ok(writer) => {
+                    info!(path = %path, num_domains, "[posted_price] publishing shared-memory price board");
+                    Some(Arc::new(writer))
+                },
+                Err(err) => {
+                    warn!(path = %path, error = %err, "[posted_price] failed to initialize price board; continuing without it");
+                    None
+                },
+            });
+        let price_board_refresh_ms = config
+            .and_then(|c| c.price_board_refresh_ms)
+            .unwrap_or(DEFAULT_PRICE_BOARD_REFRESH_MS)
+            .max(1);
+        let has_price_board = price_board.is_some();
+
+        let coordinator = Arc::new(Self {
             estimator: RwLock::new(estimator),
             fn_state: RwLock::new(HashMap::new()),
             domain_fn_s_i: RwLock::new(HashMap::new()),
@@ -1736,13 +1776,37 @@ impl PostedPriceCoordinator {
             disable_pricing,
             cores_per_domain,
             domain_assigned_cores,
+            domain_cpu_masks,
             domain_slowdowns,
+            price_board,
             max_queue_len,
             num_domains,
             rr_counter: AtomicU64::new(0),
             last_pelt_poll_ns: AtomicU64::new(0),
             start_instant: Instant::now(),
-        })
+        });
+
+        if has_price_board {
+            coordinator.publish_price_board();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let weak = Arc::downgrade(&coordinator);
+                let interval = std::time::Duration::from_millis(price_board_refresh_ms);
+                handle.spawn(async move {
+                    let mut ticker = tokio::time::interval(interval);
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    loop {
+                        ticker.tick().await;
+                        let Some(coord) = weak.upgrade() else {
+                            break;
+                        };
+                        coord.refresh_pelt_if_due();
+                        coord.publish_price_board();
+                    }
+                });
+            }
+        }
+
+        coordinator
     }
 
     pub fn set_container_manager(&self, manager: Weak<ContainerManager>) {
@@ -2028,7 +2092,39 @@ impl PostedPriceCoordinator {
             for (d, util, runnable) in samples {
                 est.on_pelt_sample(d, util, runnable);
             }
+            drop(est);
+            self.publish_price_board();
         }
+    }
+
+    /// Publish current per-domain prices to the optional shared-memory price board.
+    /// Strict no-op when `price_board_path` is not configured.
+    pub fn publish_price_board(&self) {
+        let Some(board) = self.price_board.as_ref() else {
+            return;
+        };
+        let est = self.estimator.read();
+        let mut slots = Vec::with_capacity(self.num_domains);
+        for d in 0..self.num_domains {
+            let cores = self.domain_assigned_cores.get(d).copied().unwrap_or(self.cores_per_domain).max(1);
+            let (cpu_mask_lo, cpu_mask_hi) = self.domain_cpu_masks.get(d).copied().unwrap_or((0, 0));
+            let speed_slowdown = self.domain_slowdowns.get(d).copied().unwrap_or(1.0);
+            let load = est.predict(d);
+            let unit = domain_cpu_price(load, cores as f64);
+            slots.push(DomainPriceSlot {
+                domain_id: d as u32,
+                cores,
+                cpu_mask_lo,
+                cpu_mask_hi,
+                effective_rho: load.effective_rho,
+                active_weight: load.active_weight,
+                sigma_d: unit.sigma_d,
+                p_d: unit.p_d,
+                speed_slowdown,
+            });
+        }
+        drop(est);
+        board.write(&slots);
     }
 
     // ========================================================================
@@ -2036,7 +2132,9 @@ impl PostedPriceCoordinator {
     // ========================================================================
 
     pub fn on_dispatch(&self, domain: DomainId, fqdn: &str, weight: f64) -> f64 {
-        self.estimator.write().on_dispatch(domain, fqdn, weight)
+        let footprint = self.estimator.write().on_dispatch(domain, fqdn, weight);
+        self.publish_price_board();
+        footprint
     }
 
     pub fn on_complete(&self, domain: DomainId, fqdn: &str, weight: f64) {
@@ -2053,6 +2151,7 @@ impl PostedPriceCoordinator {
         self.estimator
             .write()
             .on_complete(domain, fqdn, weight, footprint_used);
+        self.publish_price_board();
     }
 
     pub fn on_util_sample(

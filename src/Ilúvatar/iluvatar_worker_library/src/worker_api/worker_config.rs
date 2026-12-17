@@ -583,6 +583,13 @@ pub struct PostedPriceConfig {
     pub disable_pricing: Option<bool>,
     /// Optional legacy calibration block retained for config compatibility.
     pub pricing_calibration: Option<CongestionPricingCalibration>,
+    /// Optional shared-memory file path (e.g. `"/dev/shm/iluvatar_posted_price"`) to publish
+    /// per-domain posted prices for external co-runners via a lock-free `mmap` seqlock.
+    /// Default `None` (no file created, no overhead, zero behavior change).
+    pub price_board_path: Option<String>,
+    /// Background refresh interval (ms) for publishing PELT/price updates while idle when
+    /// `price_board_path` is set (default `25` ms).
+    pub price_board_refresh_ms: Option<u64>,
 }
 
 pub type CongestionPricingConfig = PostedPriceConfig;

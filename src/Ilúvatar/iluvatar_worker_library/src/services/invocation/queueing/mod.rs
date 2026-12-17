@@ -30,6 +30,7 @@ pub mod minheap_ed;
 pub mod minheap_iat;
 pub mod queueless;
 pub mod congestion_pricing;
+pub mod price_board;
 pub mod posted_price {
     pub use super::congestion_pricing::*;
 }
