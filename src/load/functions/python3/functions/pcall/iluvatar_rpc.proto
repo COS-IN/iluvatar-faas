@@ -1,0 +1,209 @@
+syntax = "proto3";
+
+package iluvatar_rpc;
+
+message PingRequest {
+  string message = 1;
+  string transaction_id = 2;
+}
+
+message PingResponse {
+  string message = 1;
+}
+
+message InvokeRequest {
+  string function_name = 1;
+  string function_version = 2;
+  string json_args = 3;
+  string transaction_id = 4;
+}
+
+message RegisteredFunction {
+  string function_name = 1;
+  string function_version = 2;
+  string image_name = 3;
+}
+
+
+message ListFunctionRequest {
+  string transaction_id = 1;
+}
+
+message ListFunctionResponse {
+  repeated RegisteredFunction functions = 1;
+}
+
+message InvokeResponse {
+  string json_result = 1;
+  bool success = 2;
+  // The E2E latency between the worker and the container
+  uint64 duration_us = 3;
+  // The compute resource the invocation was run on
+  uint32 compute = 4;
+  // The state of the container the invocation was run on
+  ContainerState container_state = 5;
+  // The container cpu utilization on the worker for this invocation.
+  uint64 cpu_utilization = 6;
+}
+// Possible states of a container
+enum ContainerState {
+  // An error occured elsewhere
+  ERROR = 0;
+  // The container is unhealthy and should not be used
+  Unhealthy = 1;
+  // The container was started on-demand for an invocation and nothing has run on it yet
+  COLD = 2;
+  // The container was pre-warmed by a request and as not run anything yet
+  PREWARM = 3;
+  // The container has completed at least one invocation
+  WARM = 4;
+}
+
+message InvokeAsyncRequest {
+  string function_name = 1;
+  string function_version = 2;
+  string json_args = 3;
+  string transaction_id = 4;
+}
+message InvokeAsyncResponse {
+  string lookup_cookie = 1;
+  bool success = 2;
+}
+message InvokeAsyncLookupRequest {
+  string lookup_cookie = 1;
+  string transaction_id = 2;
+}
+
+message PrewarmRequest {
+  string function_name = 1;
+  string function_version = 2;
+  string transaction_id = 3;
+  // The compute platforms that the function can run on. Optional
+  uint32 compute = 4;
+}
+message PrewarmResponse {
+  bool success = 1;
+  string message = 2;
+}
+
+message RegisterRequest {
+  string function_name = 1;
+  string function_version = 2;
+  string image_name = 3;
+  int64 memory = 4;
+  uint32 cpus = 5;
+  uint32 parallel_invokes = 6;
+  string transaction_id = 7;
+  LanguageRuntime language = 8;
+  // The compute platforms that the function can run on. Passing multiple means the function can optional run on any of them, and the platform will choose at execution time.
+  uint32 compute = 9;
+  // The compute platforms that the function can run on. Passing multiple means the function can optional run on any of them, and the platform will choose at execution time.
+  uint32 isolate = 10;
+  // The type of server built into the image, see `ContainerServer`
+  uint32 container_server = 11;
+  // Optional. A serialized string of the iluvatar_library::types::ResourceTimings struct to pre-populate the worker with information
+  string resource_timings_json = 12;
+  // Marks this function as purely internal to the Ilúvatar control plane.
+  bool system_function = 13;
+}
+
+message RegisterResponse {
+  // If there was an error in registration.
+  bool success = 1;
+  // The FQDN (fully-qualified domain name) used for internal representation.
+  // Empty if failed.
+  string fqdn = 2;
+  // Cause of failure.
+  string error = 3;
+}
+
+message StatusRequest {
+  string transaction_id = 1;
+}
+
+message StatusResponse {
+  uint64 cpu_queue_len = 1;
+  uint64 gpu_queue_len = 2;
+  double used_mem_pct = 3;
+  double cpu_util = 4;
+  double cpu_load_avg = 5;
+  double gpu_load_avg = 6;
+  uint32 num_running_funcs = 7;
+  string worker_name = 8;
+  uint64 timestamp = 9;
+}
+
+message HealthRequest {
+  string transaction_id = 1;
+}
+
+enum RpcHealthStatus {
+  HEALTHY = 0;
+  UNHEALTHY = 1;
+}
+message HealthResponse {
+  RpcHealthStatus status = 1;
+}
+
+message CleanRequest {
+  string transaction_id = 1;
+}
+message CleanResponse {
+}
+
+// The language a function's code uses
+enum LanguageRuntime {
+  // Use when the the function being created is registered with an image, not code. As we don't need to know the language.
+  NOLANG = 0;
+  PYTHON3 = 1;
+}
+
+message EstInvokeRequest {
+    repeated string fqdns = 1;
+    string transaction_id = 2;
+}
+message EstInvokeResponse {
+    // These are in the same order as [EstInvokeRequest.fqdns].
+    // If a value is 0.0, either an error occurred in the worker for it, or insufficient information was available to make an estimation.
+    // Will query GPU queue only instead of CPU if function supports GPU compute.
+    repeated double est_time = 1;
+}
+
+service IluvatarWorker {
+  rpc ping(PingRequest) returns (PingResponse) {}
+  rpc prewarm(PrewarmRequest) returns (PrewarmResponse) {}
+  rpc invoke(InvokeRequest) returns (InvokeResponse) {}
+  rpc invoke_async(InvokeAsyncRequest) returns (InvokeAsyncResponse) {}
+  rpc invoke_async_check(InvokeAsyncLookupRequest) returns (InvokeResponse) {}
+  rpc register(RegisterRequest) returns (RegisterResponse) {}
+  rpc health(HealthRequest) returns (HealthResponse) {}
+  rpc status(StatusRequest) returns (StatusResponse) {}
+  // Instruct the worker to remove all containers it has created
+  rpc clean(CleanRequest) returns (CleanResponse) {}
+  rpc list_registered_funcs(ListFunctionRequest) returns (ListFunctionResponse) {}
+  // Returns the estimated E2E in seconds for each of the FQDNs when they are invoked concurrently.
+  rpc est_invoke_time(EstInvokeRequest) returns (EstInvokeResponse) {}
+}
+
+message RegisterWorkerRequest {
+  string name = 1;
+  string host = 3;
+  uint32 port = 4;
+  int64 memory = 5;
+  uint32 cpus = 6;
+  uint32 compute = 7;
+  uint32 isolation = 8;
+  uint32 gpus = 9;
+}
+message RegisterWorkerResponse {
+}
+
+service IluvatarController {
+  rpc ping(PingRequest) returns (PingResponse) {}
+  rpc prewarm(PrewarmRequest) returns (PrewarmResponse) {}
+  rpc invoke(InvokeRequest) returns (InvokeResponse) {}
+  rpc invoke_async(InvokeAsyncRequest) returns (InvokeAsyncResponse) {}
+  rpc invoke_async_check(InvokeAsyncLookupRequest) returns (InvokeResponse) {}
+  rpc register(RegisterRequest) returns (RegisterResponse) {}
+  rpc register_worker(RegisterWorkerRequest) returns (RegisterWorkerResponse) {}
+}
