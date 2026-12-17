@@ -22,6 +22,7 @@ use tracing::{debug, error};
 
 //  CPU focused queues
 pub mod avail_scale;
+pub mod cidre;
 pub mod cold_priority;
 pub mod fcfs;
 pub mod minheap;

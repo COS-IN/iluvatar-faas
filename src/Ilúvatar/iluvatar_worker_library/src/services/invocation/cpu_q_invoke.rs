@@ -1,5 +1,6 @@
 use super::queueing::{
     avail_scale::AvailableScalingQueue,
+    cidre::{CidreCoordinator, CidreLifecycle, CidreQueueMode},
     cold_priority::ColdPriorityQueue,
     congestion_pricing::{
         CongestionPricingTimingSample, DomainId, PostedPriceCoordinator, PostedPriceInvocationLifecycle,
@@ -50,6 +51,7 @@ lazy_static::lazy_static! {
 
 pub struct CpuQueueingInvoker {
     posted_price: Option<Arc<PostedPriceCoordinator>>,
+    cidre: Option<Arc<CidreCoordinator>>,
     cont_manager: Arc<ContainerManager>,
     invocation_config: Arc<InvocationConfig>,
     cmap: WorkerCharMap,
@@ -89,11 +91,12 @@ impl CpuQueueingInvoker {
         );
         let (bypass_thread, bypass_tx, bypass_rx) = Self::bypass_thread();
 
-        let (queue, posted_price) =
+        let (queue, posted_price, cidre) =
             Self::get_invoker_queue(&invocation_config, &cmap, &cont_manager, &cpu, tid)?;
 
         let svc = Arc::new(CpuQueueingInvoker {
             posted_price,
+            cidre,
             queue,
             cont_manager,
             invocation_config,
@@ -127,21 +130,25 @@ impl CpuQueueingInvoker {
         cont_manager: &Arc<ContainerManager>,
         cpu: &Arc<CpuResourceTracker>,
         tid: &TransactionId,
-    ) -> Result<(Arc<dyn InvokerCpuQueuePolicy>, Option<Arc<PostedPriceCoordinator>>)> {
+    ) -> Result<(
+        Arc<dyn InvokerCpuQueuePolicy>,
+        Option<Arc<PostedPriceCoordinator>>,
+        Option<Arc<CidreCoordinator>>,
+    )> {
         if let Some(pol) = invocation_config.queue_policies.get(&Compute::CPU) {
             match CpuQueuePolicy::from_str(pol.as_str())? {
-                CpuQueuePolicy::None => Ok((Queueless::new()?, None)),
-                CpuQueuePolicy::Fcfs => Ok((FCFSQueue::new(cont_manager.clone(), cmap.clone())?, None)),
-                CpuQueuePolicy::MinHeap => Ok((MinHeapQueue::new(tid, cmap.clone(), cont_manager.clone())?, None)),
-                CpuQueuePolicy::MinheapEd => Ok((MinHeapEDQueue::new(tid, cmap.clone(), cont_manager.clone())?, None)),
+                CpuQueuePolicy::None => Ok((Queueless::new()?, None, None)),
+                CpuQueuePolicy::Fcfs => Ok((FCFSQueue::new(cont_manager.clone(), cmap.clone())?, None, None)),
+                CpuQueuePolicy::MinHeap => Ok((MinHeapQueue::new(tid, cmap.clone(), cont_manager.clone())?, None, None)),
+                CpuQueuePolicy::MinheapEd => Ok((MinHeapEDQueue::new(tid, cmap.clone(), cont_manager.clone())?, None, None)),
                 CpuQueuePolicy::MinheapIat => {
-                    Ok((MinHeapIATQueue::new(tid, cmap.clone(), cont_manager.clone())?, None))
+                    Ok((MinHeapIATQueue::new(tid, cmap.clone(), cont_manager.clone())?, None, None))
                 },
                 CpuQueuePolicy::ColdPriority => {
-                    Ok((ColdPriorityQueue::new(cont_manager.clone(), tid, cmap.clone())?, None))
+                    Ok((ColdPriorityQueue::new(cont_manager.clone(), tid, cmap.clone())?, None, None))
                 },
                 CpuQueuePolicy::Scaling => {
-                    Ok((AvailableScalingQueue::new(cont_manager.clone(), tid, cmap.clone())?, None))
+                    Ok((AvailableScalingQueue::new(cont_manager.clone(), tid, cmap.clone())?, None, None))
                 },
                 CpuQueuePolicy::PostedPrice => {
                     let flb_weak = cpu
@@ -156,7 +163,15 @@ impl CpuQueueingInvoker {
                         Some(cont_manager.clone()),
                         fallback_cores,
                     );
-                    Ok((coordinator.clone(), Some(coordinator)))
+                    Ok((coordinator.clone(), Some(coordinator), None))
+                },
+                CpuQueuePolicy::CidreFcfs => {
+                    let coord = CidreCoordinator::new(CidreQueueMode::Fcfs, cont_manager.clone(), cmap.clone());
+                    Ok((coord.clone(), None, Some(coord)))
+                },
+                CpuQueuePolicy::CidreSrpt => {
+                    let coord = CidreCoordinator::new(CidreQueueMode::Srpt, cont_manager.clone(), cmap.clone());
+                    Ok((coord.clone(), None, Some(coord)))
                 },
             }
         } else {
@@ -248,6 +263,7 @@ impl CpuQueueingInvoker {
                             Box::new(permits),
                             actual_domain,
                             Some(lifecycle),
+                            None,
                         );
                     },
                     Ok(None) => {
@@ -267,6 +283,31 @@ impl CpuQueueingInvoker {
             return;
         }
 
+        if let Some(cidre) = &self.cidre {
+            loop {
+                if !self.cpu.has_free_capacity(1) {
+                    break;
+                }
+                let Some((item, cidre_lc)) = cidre.pop_dispatchable() else {
+                    break;
+                };
+                if let Some((actual_domain, permit)) = self.acquire_resources_to_run(&item, &[]).await {
+                    if !item.lock() {
+                        drop(cidre_lc);
+                        drop(permit);
+                        continue;
+                    }
+                    self.spawn_tokio_worker(self.clone(), item, permit, actual_domain, None, Some(cidre_lc));
+                } else {
+                    let enq_at = cidre_lc.enqueued_at;
+                    drop(cidre_lc);
+                    cidre.requeue_front(&item, enq_at);
+                    break;
+                }
+            }
+            return;
+        }
+
         // Standard path for non-pricing queues (`fcfs`, `minheap`, etc.):
         // pass `&[]` so `fineloadbalancing.lbpolicy` (`least_loaded`, `power_of_two`, etc.) selects the domain.
         while let Some(_peek_item) = self.queue.peek_queue() {
@@ -276,7 +317,7 @@ impl CpuQueueingInvoker {
                     if !item.lock() {
                         break;
                     }
-                    self.spawn_tokio_worker(self.clone(), item, permit, actual_domain, None);
+                    self.spawn_tokio_worker(self.clone(), item, permit, actual_domain, None, None);
                     break;
                 } else {
                     tokio::time::sleep(Duration::from_millis(self.invocation_config.queue_sleep_ms.max(1))).await;
@@ -389,7 +430,7 @@ impl CpuQueueingInvoker {
     }
 
     /// Runs the specific invocation inside a new tokio worker thread
-    #[cfg_attr(feature = "full_spans", tracing::instrument(level="debug", skip(self, invoker_svc, item, permit, lifecycle), fields(tid=item.tid)))]
+    #[cfg_attr(feature = "full_spans", tracing::instrument(level="debug", skip(self, invoker_svc, item, permit, lifecycle, cidre_lc), fields(tid=item.tid)))]
     fn spawn_tokio_worker(
         &self,
         invoker_svc: Arc<Self>,
@@ -397,6 +438,7 @@ impl CpuQueueingInvoker {
         permit: Box<dyn Drop + Send>,
         actual_domain: DomainId,
         lifecycle: Option<PostedPriceInvocationLifecycle>,
+        cidre_lc: Option<CidreLifecycle>,
     ) {
         #[cfg(feature = "full_spans")]
         {
@@ -405,7 +447,7 @@ impl CpuQueueingInvoker {
                 async move {
                     debug!(tid = item.tid, "Launching invocation thread for queued item");
                     invoker_svc
-                        .invocation_worker_thread(item, permit, actual_domain, lifecycle)
+                        .invocation_worker_thread(item, permit, actual_domain, lifecycle, cidre_lc)
                         .await;
                 }
                 .instrument(span),
@@ -416,21 +458,22 @@ impl CpuQueueingInvoker {
             let _handle = tokio_spawn_thread(async move {
                 debug!(tid = item.tid, "Launching invocation thread for queued item");
                 invoker_svc
-                    .invocation_worker_thread(item, permit, actual_domain, lifecycle)
+                    .invocation_worker_thread(item, permit, actual_domain, lifecycle, cidre_lc)
                     .await;
             });
         }
     }
 
-    #[cfg_attr(feature = "full_spans", tracing::instrument(level="debug", skip(self, item, permit, lifecycle), fields(tid=item.tid)))]
+    #[cfg_attr(feature = "full_spans", tracing::instrument(level="debug", skip(self, item, permit, lifecycle, cidre_lc), fields(tid=item.tid)))]
     async fn invocation_worker_thread(
         &self,
         item: Arc<EnqueuedInvocation>,
         permit: Box<dyn Drop + Send>,
         actual_domain: DomainId,
         lifecycle: Option<PostedPriceInvocationLifecycle>,
+        cidre_lc: Option<CidreLifecycle>,
     ) {
-        match self.invoke(&item, Some(permit), actual_domain, lifecycle).await {
+        match self.invoke(&item, Some(permit), actual_domain, lifecycle, cidre_lc).await {
             Ok((result, duration, compute, state, cpu_utilization)) => {
                 item.mark_successful(result, duration, compute, state, cpu_utilization)
             },
@@ -512,13 +555,14 @@ impl CpuQueueingInvoker {
     /// Acquires a container on `actual_domain`, updates `container.last_domain` and the BPF
     /// cgroup assignment map with `(actual_domain, s_i, w_0)`, executes the function, and
     /// releases lifecycle guards + core permits cleanly on all exit paths.
-    #[cfg_attr(feature = "full_spans", tracing::instrument(skip(self, item, permit, lifecycle), fields(tid=item.tid)))]
+    #[cfg_attr(feature = "full_spans", tracing::instrument(skip(self, item, permit, lifecycle, cidre_lc), fields(tid=item.tid)))]
     async fn invoke<'a>(
         &'a self,
         item: &'a Arc<EnqueuedInvocation>,
         permit: Option<Box<dyn Drop + Send>>,
         actual_domain: DomainId,
         mut lifecycle: Option<PostedPriceInvocationLifecycle>,
+        mut cidre_lc: Option<CidreLifecycle>,
     ) -> Result<(ParsedResult, Duration, Compute, ContainerState, Utilization)> {
         debug!(tid = item.tid, "Internal invocation starting");
         let (pricing_queue_ms, timing_started_at) = self
@@ -555,9 +599,25 @@ impl CpuQueueingInvoker {
                         ));
                     }
                 }
+                if let Some(clc) = cidre_lc.as_mut() {
+                    if let Some(mut wg) = clc.warm_claim_guard.take() {
+                        wg.finish_now();
+                    }
+                    if clc.boot_guard.is_none() {
+                        if let Some(cidre) = &self.cidre {
+                            clc.boot_guard = Some(cidre.start_boot_guard(&item.registration.fqdn));
+                        }
+                    }
+                }
                 self.cold_starting.fetch_add(1, Ordering::Relaxed);
                 let result = f.await;
                 self.cold_starting.fetch_sub(1, Ordering::Relaxed);
+                if let Some(clc) = cidre_lc.as_mut() {
+                    if let Some(mut bg) = clc.boot_guard.take() {
+                        bg.finish_now();
+                        self.signal.notify_one();
+                    }
+                }
                 if let Some(lc) = lifecycle.as_mut() {
                     if let Some(mut bg) = lc.boot_guard.take() {
                         bg.finish_now();
@@ -588,6 +648,15 @@ impl CpuQueueingInvoker {
                         {
                             self.signal.notify_one();
                         }
+                    }
+                }
+                if let Some(clc) = cidre_lc.as_mut() {
+                    if let Some(mut wg) = clc.warm_claim_guard.take() {
+                        wg.finish_now();
+                    }
+                    if let Some(mut bg) = clc.boot_guard.take() {
+                        bg.finish_now();
+                        self.signal.notify_one();
                     }
                 }
                 n
@@ -724,6 +793,22 @@ impl CpuQueueingInvoker {
                 obs_rho,
             );
         }
+
+        if let Some(cidre) = &self.cidre {
+            let wall_exec_ms = now().duration_since(start).as_secs_f64() * 1000.0;
+            let is_cold = matches!(result, Ok((_, _, _, ContainerState::Cold, _)));
+            cidre.record_observation(&item.registration.fqdn, wall_exec_ms, is_cold, exec_ms);
+            if let (Some(clc), Some(ex)) = (cidre_lc.as_ref(), exec_ms) {
+                cidre.emit_timing(
+                    &item.tid,
+                    &item.registration.fqdn,
+                    clc.queue_wait_ms,
+                    container_acquire_ms,
+                    ex,
+                );
+            }
+        }
+        drop(cidre_lc);
 
         // Return container to warm pool before releasing CPU permit and waking monitor_queue.
         drop(ctr_lock);

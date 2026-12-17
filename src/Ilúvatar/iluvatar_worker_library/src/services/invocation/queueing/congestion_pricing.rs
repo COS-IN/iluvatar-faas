@@ -159,6 +159,12 @@ pub trait DomainLoadEstimator: Send + Sync {
     fn cpu_bound_fraction(&self, _fqdn: &str) -> f64 {
         1.0
     }
+
+    /// Estimated core footprint `max(1.0, u_hat[fqdn])` in cores (`1.0` for single-core functions,
+    /// `> 1.0` for multi-threaded functions).
+    fn estimated_footprint_cores(&self, _fqdn: &str) -> f64 {
+        1.0
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -609,6 +615,10 @@ impl DomainLoadEstimator for UtilWeightedEstimator {
     fn cpu_bound_fraction(&self, fqdn: &str) -> f64 {
         self.raw_u_hat(fqdn).clamp(0.0, 1.0)
     }
+
+    fn estimated_footprint_cores(&self, fqdn: &str) -> f64 {
+        self.estimated_footprint(fqdn)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -995,6 +1005,14 @@ impl DomainLoadEstimator for PeltBiasObserverEstimator {
 
     fn domain_counts(&self, domain: DomainId) -> (u32, u32) {
         self.l1.domain_counts(domain)
+    }
+
+    fn cpu_bound_fraction(&self, fqdn: &str) -> f64 {
+        self.l1.raw_u_hat(fqdn).clamp(0.0, 1.0)
+    }
+
+    fn estimated_footprint_cores(&self, fqdn: &str) -> f64 {
+        self.l1.estimated_footprint(fqdn)
     }
 }
 
@@ -1485,6 +1503,7 @@ pub struct PostedPriceCoordinator {
     online_sensitivity: bool,
     online_domain_speed: bool,
     pe_compute_affinity: bool,
+    disable_pricing: bool,
     cores_per_domain: u32,
     domain_assigned_cores: Vec<u32>,
     domain_slowdowns: Vec<f64>,
@@ -1659,6 +1678,7 @@ impl PostedPriceCoordinator {
         let online_sensitivity = config.and_then(|c| c.online_sensitivity).unwrap_or(false);
         let online_domain_speed = config.and_then(|c| c.online_domain_speed).unwrap_or(false);
         let pe_compute_affinity = config.and_then(|c| c.pe_compute_affinity).unwrap_or(false);
+        let disable_pricing = config.and_then(|c| c.disable_pricing).unwrap_or(false);
         let heterogeneous_speed_aware = config.and_then(|c| c.heterogeneous_speed_aware).unwrap_or(true);
         let speed_gamma = config
             .and_then(|c| c.speed_slowdown_exponent)
@@ -1713,6 +1733,7 @@ impl PostedPriceCoordinator {
             online_sensitivity,
             online_domain_speed,
             pe_compute_affinity,
+            disable_pricing,
             cores_per_domain,
             domain_assigned_cores,
             domain_slowdowns,
@@ -2372,21 +2393,26 @@ impl PostedPriceCoordinator {
         let is_cold = !has_idle;
 
         // Brief read lock on `estimator` ONLY; never held across `acquire_cores`.
-        let (estimates, diags, pelt_vals, has_slots, total_activity, u_f) = {
+        let (estimates, diags, pelt_vals, has_slots, total_activity, u_f, footprint) = {
             let est_guard = self.estimator.read();
             let mut ests = Vec::with_capacity(n);
             let mut dgs = Vec::with_capacity(n);
             let mut pelts = Vec::with_capacity(n);
             let mut slots = Vec::with_capacity(n);
             for d in 0..n {
-                ests.push(est_guard.predict(d));
+                let est = est_guard.predict(d);
+                ests.push(est);
                 dgs.push(est_guard.diagnostics(d));
                 pelts.push(est_guard.latest_pelt(d));
-                slots.push(est_guard.domain_counts(d).0 < self.domain_cores(d));
+                // Footprint-aware slot check: identical to `in_flight < domain_cores` for
+                // single-core functions (`footprint == 1.0`), and properly demotes domains
+                // saturated by multi-threaded functions (`effective_rho >= 1.0`).
+                slots.push(est_guard.domain_counts(d).0 < self.domain_cores(d) && est.effective_rho < 1.0 - 1e-9);
             }
             let activity = est_guard.total_active_activity();
             let u_frac = est_guard.cpu_bound_fraction(fqdn);
-            (ests, dgs, pelts, slots, activity, u_frac)
+            let fp = est_guard.estimated_footprint_cores(fqdn);
+            (ests, dgs, pelts, slots, activity, u_frac, fp)
         };
 
         let p_bar_host = if self.pe_compute_affinity && n > 1 {
@@ -2455,10 +2481,18 @@ impl PostedPriceCoordinator {
                 cand.externality_cost += boot_externality_cost;
                 cand.total_price += boot_externality_cost;
             }
+            if footprint > 1.0 {
+                // Multi-threaded function (`u_hat > 1.0`): raises domain load by `footprint / C_d`,
+                // so execution externality scales linearly with `footprint` (no-op for single-core).
+                let extra_ext = (footprint - 1.0) * unit.p_d * (alpha_d * s_i);
+                cand.externality_cost += extra_ext;
+                cand.total_price += extra_ext;
+            }
             if self.pe_compute_affinity && alpha_d > 1.01 && !is_cold {
                 // Zero-parameter host-capacity opportunity cost: extra core-ms `(alpha_d - 1) * u_f * s_i`
                 // consumed on a slower domain priced at the host's mean marginal congestion price `p_bar_host`.
-                let capacity_opp_cost = p_bar_host * (alpha_d - 1.0) * u_f * s_i;
+                let eff_u = footprint.max(u_f);
+                let capacity_opp_cost = p_bar_host * (alpha_d - 1.0) * eff_u * s_i;
                 cand.externality_cost += capacity_opp_cost;
                 cand.total_price += capacity_opp_cost;
             }
@@ -2469,6 +2503,13 @@ impl PostedPriceCoordinator {
             }
             if cand.benefit_b_i > 0.0 {
                 cand.toll_to_benefit = cand.total_price / cand.benefit_b_i;
+            }
+            if self.disable_pricing {
+                cand.private_cost = 0.0;
+                cand.externality_cost = 0.0;
+                cand.state_cost = 0.0;
+                cand.total_price = 0.0;
+                cand.toll_to_benefit = 0.0;
             }
             cand.l1_rho = diag.l1_rho;
             cand.bias_cores = diag.bias_cores;
@@ -2497,7 +2538,10 @@ impl PostedPriceCoordinator {
         let best_alpha = self.effective_domain_slowdown(fqdn, best.domain);
         let best_speed_diff = best.w_0 * (best_alpha - 1.0) * best.s_i_ms;
         let host_idle = total_activity.0 == 0 && total_activity.1 == 0;
-        let cold_admitted = !is_cold || (best.total_price - best_speed_diff) <= best.benefit_b_i || host_idle;
+        let cold_admitted = self.disable_pricing
+            || !is_cold
+            || (best.total_price - best_speed_diff) <= best.benefit_b_i
+            || host_idle;
 
         let snapshot = DispatchPriceSnapshot {
             ranked_first: best.domain,

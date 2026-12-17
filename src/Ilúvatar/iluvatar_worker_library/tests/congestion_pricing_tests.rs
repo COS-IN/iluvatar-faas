@@ -1519,3 +1519,56 @@ fn test_online_domain_speed_alpha_learning_and_routing() {
     let (bfs_ranked, _) = coord.rank_domains_with_state("bfs", true, &[0, 1], 1);
     assert_eq!(bfs_ranked[0], 0, "LLC-sensitive bfs must prefer big-L3 D0 at equal rho");
 }
+
+#[test]
+fn test_multithreaded_footprint_externality_and_slot_demotion() {
+    let cmap = worker_char_map();
+    cmap.update("single", Chars::CpuWarmTime, 0.100);
+    cmap.update("linpack", Chars::CpuWarmTime, 0.100);
+
+    // Heterogeneous D0=8t, D1=16t with L1 UtilWeightedEstimator.
+    let domain_cores = vec![8, 16];
+    let coord = PostedPriceCoordinator::with_domain_cores_and_estimator(
+        None,
+        FineLoadBalancingWeak::new(),
+        cmap,
+        None,
+        domain_cores.clone(),
+        Box::new(UtilWeightedEstimator::from_config_heterogeneous(domain_cores, None)),
+    );
+
+    // Train L1 footprints at low contention: `single` -> 0.85 (floor 1.0), `linpack` -> 4.0 cores.
+    for _ in 0..30 {
+        coord.on_util_sample(0, "single", 0.85, 0.20);
+        coord.on_util_sample(0, "linpack", 4.0, 0.20);
+    }
+
+    // Put 2 single-core jobs on D0 (rho=2/8=0.25) and 4 on D1 (rho=4/16=0.25).
+    for _ in 0..2 {
+        coord.on_dispatch(0, "single", 0.10);
+    }
+    for _ in 0..4 {
+        coord.on_dispatch(1, "single", 0.10);
+    }
+
+    // Compare externality_cost on D0: `linpack` (4 cores) must pay ~4x `single` (1 core)
+    // for identical s_i = 100 ms.
+    let (_, snap_single) = coord.rank_domains_with_state("single", true, &[0, 1], 1);
+    let (_, snap_mt) = coord.rank_domains_with_state("linpack", true, &[0, 1], 1);
+    let ext_single = snap_single.candidates.iter().find(|c| c.domain == 0).unwrap().externality_cost;
+    let ext_mt = snap_mt.candidates.iter().find(|c| c.domain == 0).unwrap().externality_cost;
+    assert!(
+        (ext_mt / ext_single - 4.0).abs() < 0.05,
+        "expected 4-core linpack externality ({ext_mt}) ~= 4x single ({ext_single})"
+    );
+
+    // Now saturate D0 (8 threads) with two 4-core `linpack` dispatches (`in_flight == 2 < 8`,
+    // yet `effective_rho >= 1.0`): D0 must be demoted behind D1 even when `single` has a warm container only on D0!
+    coord.on_dispatch(0, "linpack", 0.10);
+    coord.on_dispatch(0, "linpack", 0.10);
+    let (ranked_after, _) = coord.rank_domains_with_state("single", true, &[0], 1);
+    assert_eq!(
+        ranked_after[0], 1,
+        "D0 saturated by multi-threaded footprints (rho >= 1.0) must be demoted behind D1"
+    );
+}

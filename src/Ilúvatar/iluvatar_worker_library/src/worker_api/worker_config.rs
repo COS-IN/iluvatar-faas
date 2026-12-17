@@ -233,6 +233,11 @@ pub struct FineLoadBalancingConfig {
     /// "e2e_buckets":  [  ],
     pub e2e_buckets: Vec<i32>,
 
+    /// Optional logical-core count assigned to the FIFO tier for `size_fifo_cfs` when
+    /// `preallocated_groups.groups` is not explicitly specified.
+    #[serde(default)]
+    pub fifo_cores: Option<usize>,
+
     /// "static_sel_conc_limit"         : {
     ///      "torch_rnn"       : 0,
     ///      "float_operation" : 1
@@ -425,6 +430,10 @@ pub enum CpuQueuePolicy {
     Scaling,
     #[serde(rename = "posted_price", alias = "congestion_pricing")]
     PostedPrice,
+    #[serde(rename = "cidre_fcfs")]
+    CidreFcfs,
+    #[serde(rename = "cidre_srpt")]
+    CidreSrpt,
 }
 
 impl std::str::FromStr for CpuQueuePolicy {
@@ -440,6 +449,8 @@ impl std::str::FromStr for CpuQueuePolicy {
             "cold_pri" => Ok(Self::ColdPriority),
             "scaling" => Ok(Self::Scaling),
             "posted_price" | "congestion_pricing" => Ok(Self::PostedPrice),
+            "cidre_fcfs" => Ok(Self::CidreFcfs),
+            "cidre_srpt" => Ok(Self::CidreSrpt),
             unknown => anyhow::bail!("Unknown CPU queueing policy '{}'", unknown),
         }
     }
@@ -567,6 +578,9 @@ pub struct PostedPriceConfig {
     /// On heterogeneous P/E hosts, steer heavy compute jobs (`pyaes`/`gzip`) onto fast P-cores via
     /// host-throughput capacity-release pricing while routing express I/O-bound `hello` to wide E-cores (default false).
     pub pe_compute_affinity: Option<bool>,
+    /// Causal ablation flag: zero out all MSC (`sigma_d`, `p_d`), `C_mig`, and `P_cold` deferral
+    /// (`cold_admitted = true` unconditionally) while keeping `pricing_queue` `w_eff` ordering intact (default false).
+    pub disable_pricing: Option<bool>,
     /// Optional legacy calibration block retained for config compatibility.
     pub pricing_calibration: Option<CongestionPricingCalibration>,
 }

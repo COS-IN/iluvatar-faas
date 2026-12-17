@@ -23,7 +23,7 @@
       "RUST_BACKTRACE": 1
       "ILUVATAR_WORKER__name": "{{ inventory_hostname }}"
       "ILUVATAR_WORKER__port": "{{ assigned_port }}"
-      "ILUVATAR_WORKER__address" : "{{ __worker_address }}"
+      "ILUVATAR_WORKER__address" : "{{ '0.0.0.0' if (__worker_address == '127.0.0.1' or __worker_address == 'localhost') else __worker_address }}"
       "ILUVATAR_WORKER__logging__basename": "{{ inventory_hostname }}"
       "ILUVATAR_WORKER__load_balancer_host" : "{{ controller.host if cluster else '' }}"
       "ILUVATAR_WORKER__load_balancer_port" : "{{ controller.port }}"

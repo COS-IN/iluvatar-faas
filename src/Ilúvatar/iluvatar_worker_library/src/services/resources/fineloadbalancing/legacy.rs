@@ -138,17 +138,70 @@ impl BuildFineLoadBalancing for FineLoadBalancing {
     ) -> FineLoadBalancing {
         let available_cpus =
             read_scx_available_cpus().unwrap_or_else(|error| panic!("failed to read sched_ext CPU set: {error:#}"));
+        let is_size_fifo_cfs = matches!(
+            config.dispatchpolicy.to_lowercase().as_str(),
+            "size_fifo_cfs" | "sizebucketassign" | "fifo_cfs"
+        );
         let mut final_groups = if config.preallocated_groups.groups.is_empty() {
-            config
-                .preallocated_groups
-                .generate_from_cpus(&available_cpus)
-                .unwrap_or_else(|error| panic!("failed to generate FineSched CPU domains: {error:#}"))
+            if is_size_fifo_cfs && config.fifo_cores.is_some() {
+                // Generate topology-ordered (SMT-grouped) CPUs via 1-domain partition, then split at `fifo_cores`.
+                let mut one_dom = config.preallocated_groups.clone();
+                one_dom.domain_count = 1;
+                let ordered_cpus = one_dom
+                    .generate_from_cpus(&available_cpus)
+                    .ok()
+                    .and_then(|g| g.groups.into_iter().next().map(|grp| grp.cores))
+                    .unwrap_or_else(|| available_cpus.clone());
+                let total = ordered_cpus.len();
+                let split = config.fifo_cores.unwrap_or(total / 2).clamp(1, total.saturating_sub(1).max(1));
+                let fifo_ts = (super::policies::SizeFifoCfs::threshold_ms(&config).round() as u64).max(20);
+                let cfs_ts = config.preallocated_groups.timeslice_ms.max(1);
+                let prio = if config.preallocated_groups.prio.is_empty() {
+                    "arrival".to_string()
+                } else {
+                    config.preallocated_groups.prio.clone()
+                };
+                let mut groups = vec![iluvatar_finesched::SchedGroup {
+                    cores: ordered_cpus[..split].to_vec(),
+                    ts: fifo_ts,
+                    fifo: 1,
+                    prio: prio.clone(),
+                }];
+                if split < total {
+                    groups.push(iluvatar_finesched::SchedGroup {
+                        cores: ordered_cpus[split..].to_vec(),
+                        ts: cfs_ts,
+                        fifo: 0,
+                        prio,
+                    });
+                }
+                let mut built = config.preallocated_groups.clone();
+                built.domain_count = groups.len();
+                built.groups = groups;
+                built
+            } else {
+                config
+                    .preallocated_groups
+                    .generate_from_cpus(&available_cpus)
+                    .unwrap_or_else(|error| panic!("failed to generate FineSched CPU domains: {error:#}"))
+            }
         } else {
             config.preallocated_groups.clone()
         };
         final_groups = final_groups
             .constrain_to_cpus(&available_cpus)
             .unwrap_or_else(|error| panic!("invalid FineSched CPU domain map: {error:#}"));
+        if is_size_fifo_cfs
+            && final_groups.groups.len() >= 2
+            && final_groups.groups.iter().all(|g| g.fifo == 0)
+        {
+            let fifo_ts = (super::policies::SizeFifoCfs::threshold_ms(&config).round() as u64).max(20);
+            let fifo_dom_cnt = final_groups.groups.len() / 2;
+            for grp in &mut final_groups.groups[..fifo_dom_cnt] {
+                grp.fifo = 1;
+                grp.ts = fifo_ts;
+            }
+        }
         let domain_map: Vec<(usize, Vec<u32>)> = final_groups
             .groups
             .iter()
@@ -302,6 +355,9 @@ impl BuildFineLoadBalancing for FineLoadBalancing {
                 "domain_zero" | "posted_price" | "congestion_pricing" => {
                     Some(Box::new(DomainZero::new(fineloadbalancing_weak.clone())))
                 },
+                "size_fifo_cfs" | "sizebucketassign" | "fifo_cfs" => Some(Box::new(
+                    super::policies::SizeFifoCfs::new(fineloadbalancing_weak.clone(), &config),
+                )),
                 _ => None,
             };
             let lbpolicy = lbpolicy.unwrap();

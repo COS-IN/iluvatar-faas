@@ -420,4 +420,59 @@ mod fineloadbalancing_guardrails_tests {
         drop(permit_first);
         drop(permit_second);
     }
+
+    #[iluvatar_library::sim_test]
+    async fn size_fifo_cfs_routes_short_to_fifo_and_long_to_cfs() {
+        use iluvatar_library::char_map::Chars;
+        use iluvatar_worker_library::services::resources::cpu::{build_load_avg_signal, CpuResourceTracker};
+        use iluvatar_worker_library::worker_api::worker_config::CPUResourceConfig;
+
+        let (_log, _cfg, _cm, _invoker, reg, cmap, _gpu) = build_test_services(None, None, None).await;
+        let mut flb_config = FineLoadBalancingConfig::default();
+        flb_config.dispatchpolicy = "size_fifo_cfs".to_string();
+        flb_config.e2e_buckets = vec![100]; // 100 ms cutoff
+        flb_config.testing = 1;
+        // Domain 0: FIFO (fifo=1, cores=[0]), Domain 1: FIFO (fifo=1, cores=[1]),
+        // Domain 2: CFS (fifo=0, cores=[2]), Domain 3: CFS (fifo=0, cores=[3]).
+        flb_config.preallocated_groups.groups = vec![
+            SchedGroup { cores: vec![0], ts: 100, fifo: 1, prio: "arrival".to_string() },
+            SchedGroup { cores: vec![1], ts: 100, fifo: 1, prio: "arrival".to_string() },
+            SchedGroup { cores: vec![2], ts: 5, fifo: 0, prio: "arrival".to_string() },
+            SchedGroup { cores: vec![3], ts: 5, fifo: 0, prio: "arrival".to_string() },
+        ];
+        let cpu_config = Arc::new(CPUResourceConfig {
+            count: 4,
+            ..Default::default()
+        });
+        let tracker = CpuResourceTracker::new(
+            &cpu_config,
+            build_load_avg_signal(),
+            &TEST_TID,
+            cmap.clone(),
+            Some(Arc::new(flb_config)),
+        )
+        .unwrap();
+
+        let short_fn = reg.register(cpu_reg(), &TEST_TID).await.unwrap();
+        let long_fn = reg.register(cpu_reg(), &TEST_TID).await.unwrap();
+        cmap.update(&short_fn.fqdn, Chars::CpuWarmTime, 0.045); // 45 ms <= 100 ms -> FIFO {0, 1}
+        cmap.update(&long_fn.fqdn, Chars::CpuWarmTime, 0.350);  // 350 ms > 100 ms -> CFS {2, 3}
+
+        let (ds1, ps1) = tracker.acquire_cores(&short_fn, &"tid-s1".to_string(), &[]).await.unwrap().unwrap();
+        let (ds2, ps2) = tracker.acquire_cores(&short_fn, &"tid-s2".to_string(), &[]).await.unwrap().unwrap();
+        assert!(ds1 == 0 || ds1 == 1, "short function must route to FIFO domains {{0,1}}, got {ds1}");
+        assert!(ds2 == 0 || ds2 == 1, "second short function must route to FIFO domains {{0,1}}, got {ds2}");
+        assert_ne!(ds1, ds2, "two simultaneous short calls should balance across the two 1-core FIFO domains");
+
+        let (dl1, pl1) = tracker.acquire_cores(&long_fn, &"tid-l1".to_string(), &[]).await.unwrap().unwrap();
+        let (dl2, pl2) = tracker.acquire_cores(&long_fn, &"tid-l2".to_string(), &[]).await.unwrap().unwrap();
+        assert!(dl1 == 2 || dl1 == 3, "long function must route to CFS domains {{2,3}}, got {dl1}");
+        assert!(dl2 == 2 || dl2 == 3, "second long function must route to CFS domains {{2,3}}, got {dl2}");
+        assert_ne!(dl1, dl2, "two simultaneous long calls should balance across the two 1-core CFS domains");
+
+        drop(ps1);
+        drop(ps2);
+        drop(pl1);
+        drop(pl2);
+    }
 }

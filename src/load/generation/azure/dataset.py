@@ -17,15 +17,15 @@ def ecdf(index, row):
     return cdf.x, cdf.y, iats
 
 
-def compute_row_iat(row):
+def compute_row_iat(row, bucket_ms: float = 60000.0):
     iats = []
     last_t = -1
     tot = 0
     for minute in buckets:
-        invokes = row[minute]
+        invokes = int(row[minute])
         minute = int(minute)
-        tot += int(invokes)
-        time_ms = minute * 1000
+        tot += invokes
+        time_ms = minute * bucket_ms
         if invokes == 0:
             continue
         elif invokes == 1:
@@ -40,7 +40,7 @@ def compute_row_iat(row):
             if last_t == -1:
                 last_t = time_ms
 
-            sep = 1000.0 / float(invokes)
+            sep = bucket_ms / float(invokes)
             for i in range(invokes):
                 diff = (time_ms + i * sep) - last_t
                 if diff == 0:
@@ -267,7 +267,8 @@ def ecdf_trace_row(
     rng = np.random.default_rng(seed)
 
     end_ms = duration_min * secs_p_min * milis_p_sec
-    expected_invokes = ceil(end_ms / mean_iat_ms)
+    scaled_mean = max(1e-6, mean_iat_ms * scale)
+    expected_invokes = max(1, ceil(end_ms / scaled_mean))
     for i, x in enumerate(xs):
         if x >= 0:
             a = ys[i]
@@ -284,20 +285,50 @@ def ecdf_trace_row(
     trace = np.interp(bulk, ys, xs) * scale
     trace = np.cumsum(trace)
     trace = trace.tolist()
-    time = trace[-1]
+    time = float(trace[-1])
     while time < end_ms:
-        point = np.interp([rng.random()], ys, xs)
-        while point == -float("inf"):
-            point = np.interp([rng.random()], ys, xs)
-
+        u = (b - a) * rng.random() + a
+        point = float(np.interp([u], ys, xs)[0])
+        if point <= 0.0:
+            continue
         time += point * scale
-        trace.append(float(time))
+        trace.append(time)
     trace = [(func_name, int(t)) for t in trace if t < end_ms]
     return trace, (func_name, cold_dur, warm_dur, mem, mean_iat_ms)
 
 
 def divive_by_func_num(row, grouped_by_app):
     return ceil(row["AverageAllocatedMb"] / grouped_by_app[row["HashApp"]])
+
+
+def save_ecdf_plaintext(out_dir, func_hash, xs, ys, meta=None):
+    """
+    Save an ECDF as a clean plaintext CSV (iat_ms,cdf), dropping leading -inf
+    and deduplicating identical iat_ms values (keeping the max CDF value).
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    short = func_hash[:10]
+    path = os.path.join(out_dir, f"{short}_ecdf.csv")
+    # Filter finite non-negative values and deduplicate x keeping max y
+    valid = np.isfinite(xs) & (xs >= 0)
+    vx = xs[valid]
+    vy = ys[valid]
+    # Because vx is sorted, taking the last index of each unique x gives max y
+    if len(vx) > 0:
+        keep = np.empty(len(vx), dtype=bool)
+        keep[:-1] = vx[:-1] != vx[1:]
+        keep[-1] = True
+        vx = vx[keep]
+        vy = vy[keep]
+    with open(path, "w") as f:
+        f.write(f"# hash={func_hash}\n")
+        if meta:
+            for k, v in meta.items():
+                f.write(f"# {k}={v}\n")
+        f.write("iat_ms,cdf\n")
+        for x, y in zip(vx, vy):
+            f.write(f"{x:.6f},{y:.8f}\n")
+    return path, len(vx)
 
 
 def write_trace(trace, metadata, trace_save_pth, metadata_save_pth):
